@@ -27,6 +27,7 @@ mod base;
 pub(crate) mod node_text;
 pub(crate) use base::admission_cache_row_bytes;
 pub(crate) mod documents;
+pub(crate) mod erase;
 pub(crate) mod maintenance;
 mod mutate;
 mod persistence;
@@ -632,6 +633,8 @@ struct PublicationState {
     creation_serial_fence: u64,
     closing: bool,
     admissions_stopped: bool,
+    erase_owner: Option<std::thread::ThreadId>,
+    erase_pending: bool,
     #[cfg(any(test, feature = "test-seams"))]
     admission_hook: Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>,
     #[cfg(any(test, feature = "test-seams"))]
@@ -679,6 +682,7 @@ pub(crate) struct NativeGraphPublication {
     sweep_resume: Mutex<crate::property_graph::storage::consolidation::SweepResume>,
     maintenance_policy: Mutex<crate::property_graph::GraphMaintenancePolicy>,
     read_only: AtomicBool,
+    erase_durability: AtomicBool,
     #[cfg(any(test, feature = "test-seams"))]
     fail_next_publication: AtomicBool,
     #[cfg(any(test, feature = "test-seams"))]
@@ -725,6 +729,8 @@ impl NativeGraphPublication {
                 creation_serial_fence: 0,
                 closing: false,
                 admissions_stopped: false,
+                erase_owner: None,
+                erase_pending: false,
                 #[cfg(any(test, feature = "test-seams"))]
                 admission_hook: None,
                 #[cfg(any(test, feature = "test-seams"))]
@@ -744,6 +750,7 @@ impl NativeGraphPublication {
             sweep_resume: Mutex::new(Default::default()),
             maintenance_policy: Mutex::new(crate::property_graph::GraphMaintenancePolicy::default()),
             read_only: AtomicBool::new(false),
+            erase_durability: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-seams"))]
             fail_next_publication: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-seams"))]
@@ -1283,6 +1290,9 @@ impl NativeGraphPublication {
         })?;
         if state.closing {
             return Err(NativeGraphError::Store(StoreError::Closing));
+        }
+        if state.erase_pending && state.erase_owner != Some(std::thread::current().id()) {
+            return Err(NativeGraphError::Store(StoreError::SnapshotViewsOpen));
         }
         if state.admissions_stopped {
             return Err(NativeGraphError::ReadAdmissionsStopped);

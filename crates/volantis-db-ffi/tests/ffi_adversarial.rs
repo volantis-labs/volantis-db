@@ -129,6 +129,10 @@ const ABI_REGISTRY: &[AbiEntry] = &[
         coverage: AbiCoverage::InvalidProbe(probe_graph_query),
     },
     AbiEntry {
+        name: "ze_store_graph_erase",
+        coverage: AbiCoverage::InvalidProbe(probe_graph_erase),
+    },
+    AbiEntry {
         name: "ze_store_graph_maintain",
         coverage: AbiCoverage::InvalidProbe(probe_graph_maintain),
     },
@@ -496,6 +500,11 @@ const ABI_REGISTRY: &[AbiEntry] = &[
     AbiEntry {
         name: "ze_text_query_result_free",
         coverage: AbiCoverage::InvalidProbe(probe_text_query_result_free),
+    },
+    #[cfg(feature = "text")]
+    AbiEntry {
+        name: "ze_text_erase",
+        coverage: AbiCoverage::InvalidProbe(probe_text_erase),
     },
     #[cfg(feature = "text")]
     AbiEntry {
@@ -1489,6 +1498,11 @@ fn probe_text_query_result_free(_: &MatrixContext) -> ProbeResult {
 }
 
 #[cfg(feature = "text")]
+fn probe_text_erase(_: &MatrixContext) -> ProbeResult {
+    ProbeResult::Status(ze_text_erase(0))
+}
+
+#[cfg(feature = "text")]
 fn probe_text_delete(_: &MatrixContext) -> ProbeResult {
     ProbeResult::Status(ze_text_delete(
         u64::MAX,
@@ -1784,6 +1798,10 @@ fn probe_namespace_declare_cascade(_: &MatrixContext) -> ProbeResult {
 }
 fn probe_namespace_delete_cascade(_: &MatrixContext) -> ProbeResult {
     ProbeResult::Status(ze_namespace_delete_cascade(std::ptr::null()))
+}
+
+fn probe_graph_erase(_: &MatrixContext) -> ProbeResult {
+    ProbeResult::Status(ze_store_graph_erase(0))
 }
 
 fn probe_graph_maintain(_: &MatrixContext) -> ProbeResult {

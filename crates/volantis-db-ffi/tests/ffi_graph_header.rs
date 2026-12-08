@@ -256,7 +256,7 @@ fn graph_runtime_header_matches_the_graph_export_allowlist() {
         .filter(|line| line.starts_with("ze_graph_") || line.starts_with("ze_store_"))
         .map(str::to_owned)
         .collect();
-    assert_eq!(declared.len(), 13);
+    assert_eq!(declared.len(), 14);
     assert_eq!(declared, allowed);
 }
 

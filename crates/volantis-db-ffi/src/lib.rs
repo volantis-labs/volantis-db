@@ -2833,6 +2833,21 @@ pub extern "C" fn ze_text_delete(
     })
 }
 
+/// Erases previously deleted text chunks and waits for durable reclamation.
+#[cfg(feature = "text")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ze_text_erase(handle: ZeHandle) -> ZeErrorCode {
+    ffi_entry!(Some(handle), ZeErrorCode::ZeErrPanic, {
+        run_named_panic_probe("ze_text_erase");
+        finish(
+            Some(handle),
+            text_registry::with_writer(handle, |access| {
+                access.store.erase_deleted_text().map_err(FfiError::text)
+            }),
+        )
+    })
+}
+
 /// Reads a non-mutating summary of text store health.
 #[cfg(feature = "text")]
 #[unsafe(no_mangle)]

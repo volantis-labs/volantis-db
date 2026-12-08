@@ -22,6 +22,7 @@ include = [
     "ze_store_create_with_relationship_types",
     "ze_store_set_graph_maintenance_policy",
     "ze_store_graph_maintain",
+    "ze_store_graph_erase",
     "ze_store_get_nodes",
     "ze_store_get_relationships",
     "ze_store_graph_query",

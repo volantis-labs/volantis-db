@@ -279,7 +279,7 @@ napi_value TextOpen(napi_env env, napi_callback_info info) {
   });
 }
 
-enum class TextOp { Ingest, Query, Delete, Maintain, Health, ObservedComputeUnits };
+enum class TextOp { Ingest, Query, Delete, Erase, Maintain, Health, ObservedComputeUnits };
 
 bool SetTextDiagnostics(napi_env env, napi_value result,
                         const ZeQueryResult &d) {
@@ -423,7 +423,8 @@ napi_value TextCall(napi_env env, napi_callback_info info) {
     if (!store)
       return nullptr;
     auto data = std::make_shared<TextData>(store->handle);
-    if constexpr (Op != TextOp::Health && Op != TextOp::ObservedComputeUnits) {
+    if constexpr (Op != TextOp::Health && Op != TextOp::ObservedComputeUnits &&
+                  Op != TextOp::Erase) {
       if (argc < 1) {
         napi_throw_type_error(env, "ERR_MISSING_ARGS",
                               "text operation requires arguments");
@@ -548,6 +549,8 @@ napi_value TextCall(napi_env env, napi_callback_info info) {
           if constexpr (Op == TextOp::Delete)
             return ze_text_delete(data->handle, &data->deletion,
                                   &data->deleted);
+          if constexpr (Op == TextOp::Erase)
+            return ze_text_erase(data->handle);
           if constexpr (Op == TextOp::Maintain)
             return ze_text_maintain_budgeted(data->handle, &data->maintenance,
                                              &data->maintained);
@@ -562,6 +565,10 @@ napi_value TextCall(napi_env env, napi_callback_info info) {
           if (status != ZE_OK)
             return ThrowWorkerError(env, status, message);
           napi_value result;
+          if constexpr (Op == TextOp::Erase)
+            return NapiOk(env, napi_get_undefined(env, &result), "text erase")
+                       ? result
+                       : nullptr;
           if (!NapiOk(env, napi_create_object(env, &result), "text result"))
             return nullptr;
           if constexpr (Op == TextOp::Ingest) {

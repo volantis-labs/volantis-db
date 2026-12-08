@@ -307,7 +307,7 @@ class ContractTests(unittest.TestCase):
         code = '\n'.join(line[10:] for line in code.splitlines())
         code = code.replace('${{ matrix.artifact }}', 'graph-cypher')
         result = subprocess.run([sys.executable, '-c', code], cwd=ROOT,
-                                env=dict(os.environ, RELEASE_TAG='v0.1.0'),
+                                env=dict(os.environ, RELEASE_TAG='v0.1.1'),
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -320,7 +320,7 @@ class ContractTests(unittest.TestCase):
         package = json.loads(result.stdout)
         targets = {target['name']: target for target in package['targets']}
         self.assertEqual(targets['VolantisDBGraph']['url'],
-                         'https://github.com/volantis-labs/volantis-db/releases/download/v0.1.0/VolantisDBGraph.xcframework.zip')
+                         'https://github.com/volantis-labs/volantis-db/releases/download/v0.1.1/VolantisDBGraph.xcframework.zip')
         self.assertEqual(targets['VolantisDBGraph']['checksum'],
                          pin((ROOT / 'Package.swift').read_text(), graph=True))
         self.assertEqual(targets['CVolantisDB']['path'], 'bindings/swift/Sources/CVolantisDBGraph')

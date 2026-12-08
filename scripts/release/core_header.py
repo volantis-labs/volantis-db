@@ -17,6 +17,8 @@ TEXT_FUNCTIONS = {
     "ze_text_open_model",
     "ze_text_open_model_v2",
     "ze_text_delete",
+    "ze_text_erase",
+
     "ze_text_health",
     "ze_text_maintain_budgeted",
     "ze_text_ingest_v2",

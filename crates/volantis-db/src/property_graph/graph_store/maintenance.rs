@@ -54,6 +54,20 @@ impl crate::lifecycle::Store {
         self.set_native_graph_maintenance_policy(policy)
             .map_err(Into::into)
     }
+    /// Physically erases deleted graph records and their application keys
+    /// from this namespace. A deleted key becomes available for creation
+    /// again with a new entity ID. Live records and their revisions survive.
+    ///
+    /// This finishes durable reclamation before returning and resumes on the
+    /// next writable open after interruption. Close retained snapshots before
+    /// calling. Store documents can be erased with the physical purge API.
+    ///
+    /// # Errors
+    /// Returns the classified admission or storage failure.
+    pub fn graph_erase(&self) -> Result<(), GraphStoreError> {
+        self.erase_native_graph().map_err(Into::into)
+    }
+
     /// Performs one bounded maintenance step.
     /// # Errors
     /// Returns the classified admission, preparation or storage failure.

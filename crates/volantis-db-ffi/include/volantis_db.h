@@ -4332,6 +4332,11 @@ ze_error_code ze_text_delete(ze_handle handle,
                              struct ZeMutationReport *out_report);
 
 /*
+ Erases previously deleted text chunks and waits for durable reclamation.
+ */
+ze_error_code ze_text_erase(ze_handle handle);
+
+/*
  Reads a non-mutating summary of text store health.
  */
 ze_error_code ze_text_health(ze_handle handle,

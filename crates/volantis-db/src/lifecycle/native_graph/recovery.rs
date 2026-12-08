@@ -3063,6 +3063,7 @@ fn reconcile_entity_directory(
     mutations: &RecoveryMutationIndex<'_, '_>,
     base_high: u128,
     maintenance: bool,
+    erase: bool,
     target_sequence: u64,
     memory: &StorageMemory<'_>,
     resources: &mut TreeResources<'_>,
@@ -3137,6 +3138,7 @@ fn reconcile_entity_directory(
                 target,
                 target_sequence,
                 entity,
+                erase,
                 memory,
                 resources,
             )?;
@@ -3230,7 +3232,7 @@ fn fences_equal<'m>(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "recovery streams the exact permanent key ledger in both directions"
+    reason = "recovery streams the exact key ledger in both directions"
 )]
 fn reconcile_fence_directory(
     source: &RecoverySource<'_, '_>,
@@ -3238,6 +3240,7 @@ fn reconcile_fence_directory(
     document: Option<&EmbeddingTower>,
     base: GraphRoots,
     target: GraphRoots,
+    erase: bool,
     mutations: &RecoveryMutationIndex<'_, '_>,
     resources: &mut TreeResources<'_>,
 ) -> Result<(), TreeError> {
@@ -3252,6 +3255,25 @@ fn reconcile_fence_directory(
                 .ok_or(TreeError::Invalid("recovery fence is unkeyed"))?;
             let counterpart =
                 find_fence_by_key(source, catalog, document, inner_roots, key, resources)?;
+            if erase && outer_roots == base && counterpart.is_none() {
+                let (kind, id) = match fence.incarnation() {
+                    EntityId::Node(id) => (TreeKind::Nodes, id.get()),
+                    EntityId::Relationship(id) => (TreeKind::Relationships, id.get()),
+                };
+                if lookup_entry(
+                    source,
+                    target.directory(kind)?,
+                    &id.to_le_bytes(),
+                    resources,
+                )?
+                .is_none()
+                {
+                    if !fence.is_deleted() {
+                        fence.hidden_relationship(source, base, catalog, document, resources)?;
+                    }
+                    continue;
+                }
+            }
             let changed = match counterpart.as_ref() {
                 None => true,
                 Some(other) => !fences_equal(&fence, other, resources)?,
@@ -4040,7 +4062,7 @@ fn validate_mutation_state(
     Ok(())
 }
 
-fn artifact_name(path: &Path) -> Option<ArtifactId> {
+pub(super) fn artifact_name(path: &Path) -> Option<ArtifactId> {
     let name = path.file_name()?.to_str()?;
     let digits = name.strip_prefix("graph-")?.strip_suffix(".zgraph")?;
     if digits.len() != 32 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -5436,7 +5458,7 @@ impl ReplayValidator for SemanticReplay<'_, '_> {
                     Change::ReclaimIntent(_) | Change::ReclaimComplete(_) => {}
                 }
             }
-            if kind == crate::property_graph::wal::EnvelopeKind::Maintenance
+            if kind != crate::property_graph::wal::EnvelopeKind::Mutation
                 && (!retained_mutations.as_slice().is_empty()
                     || target.catalog != base.catalog
                     || target.high_waters.node != base.high_waters.node
@@ -5491,7 +5513,8 @@ impl ReplayValidator for SemanticReplay<'_, '_> {
                 TreeKind::Nodes,
                 &mutation_index,
                 base.high_waters.node,
-                kind == crate::property_graph::wal::EnvelopeKind::Maintenance,
+                kind != crate::property_graph::wal::EnvelopeKind::Mutation,
+                kind == crate::property_graph::wal::EnvelopeKind::Erasure,
                 target.sequence,
                 self.memory,
                 &mut tree,
@@ -5505,7 +5528,8 @@ impl ReplayValidator for SemanticReplay<'_, '_> {
                 TreeKind::Relationships,
                 &mutation_index,
                 base.high_waters.relationship,
-                kind == crate::property_graph::wal::EnvelopeKind::Maintenance,
+                kind != crate::property_graph::wal::EnvelopeKind::Mutation,
+                kind == crate::property_graph::wal::EnvelopeKind::Erasure,
                 target.sequence,
                 self.memory,
                 &mut tree,
@@ -5516,6 +5540,7 @@ impl ReplayValidator for SemanticReplay<'_, '_> {
                 self.document,
                 base_native,
                 target_native,
+                kind == crate::property_graph::wal::EnvelopeKind::Erasure,
                 &mutation_index,
                 &mut tree,
             )?;
@@ -5563,7 +5588,8 @@ impl ReplayValidator for SemanticReplay<'_, '_> {
                         }
                     }
                 }
-                crate::property_graph::wal::EnvelopeKind::Maintenance => {
+                crate::property_graph::wal::EnvelopeKind::Maintenance
+                | crate::property_graph::wal::EnvelopeKind::Erasure => {
                     // The target keeps a suffix of the base list and appends
                     // its own manifest; the missing prefix was retired.
                     let retired = base_count
@@ -5665,7 +5691,8 @@ impl ReplayValidator for SemanticReplay<'_, '_> {
                     crate::property_graph::wal::EnvelopeKind::Mutation => {
                         index == target_count.saturating_sub(1) && target_count > base_count
                     }
-                    crate::property_graph::wal::EnvelopeKind::Maintenance => {
+                    crate::property_graph::wal::EnvelopeKind::Maintenance
+                    | crate::property_graph::wal::EnvelopeKind::Erasure => {
                         index == target_count.saturating_sub(1)
                     }
                 };
@@ -5834,6 +5861,7 @@ fn validate_maintenance_removal(
     target: GraphRoots,
     sequence: u64,
     entity: EntityId,
+    erase: bool,
     memory: &StorageMemory<'_>,
     r: &mut TreeResources<'_>,
 ) -> Result<(), TreeError> {
@@ -5907,8 +5935,11 @@ fn validate_maintenance_removal(
     if let Some(key) = provenance.key() {
         let old = find_fence_by_key(source, catalog, document, base, key, r)?
             .ok_or(TreeError::Missing)?;
-        let new = find_fence_by_key(source, catalog, document, target, key, r)?
-            .ok_or(TreeError::Missing)?;
+        let new = find_fence_by_key(source, catalog, document, target, key, r)?;
+        if erase && new.is_none() {
+            return Ok(());
+        }
+        let new = new.ok_or(TreeError::Missing)?;
         if old.incarnation() != entity
             || new.incarnation() != entity
             || old.revision() != new.revision()

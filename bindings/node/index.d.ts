@@ -726,6 +726,10 @@ export interface MaintainReport {
  */
 export declare class Store {
   graphSetMaintenancePolicy(options: {readonly autoReclaim?: boolean; readonly reclaimAfterBytes?: number}): void;
+  /** Physically erases logically deleted graph records and releases their keys. */
+  graphErase(): void;
+  /** Resolves after durable erasure and reclamation are complete. */
+  graphEraseAsync(): Promise<void>;
   graphMaintain(options?: GraphControlOptions): GraphMaintenanceReport;
   graphMaintainAsync(options?: GraphAsyncOptions): Promise<GraphMaintenanceReport>;
   static graphSupported(): boolean;
@@ -1569,6 +1573,10 @@ export declare class TextStore {
   queryAsync(options: TextQueryOptions): Promise<TextQueryResult>;
   delete(ids: readonly DocumentId[]): MutationReport;
   deleteAsync(ids: readonly DocumentId[]): Promise<MutationReport>;
+  /** Removes deleted chunks from store files before returning. */
+  erase(): void;
+  /** Resolves after the physical purge commits. */
+  eraseAsync(): Promise<void>;
   maintain(budget?: TextMaintainBudget): TextMaintainReport;
   maintainAsync(budget?: TextMaintainBudget): Promise<TextMaintainReport>;
   health(): TextHealthReport;

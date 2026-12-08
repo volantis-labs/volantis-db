@@ -171,6 +171,15 @@ pub extern "C" fn ze_store_graph_maintain(
     })
 }
 
+/// Finishes physical erasure of logically deleted graph records and keys.
+#[unsafe(no_mangle)]
+pub extern "C" fn ze_store_graph_erase(handle: ZeHandle) -> ZeErrorCode {
+    ffi_entry!(Some(handle), ZeErrorCode::ZeErrPanic, {
+        crate::run_named_panic_probe("ze_store_graph_erase");
+        crate::finish(Some(handle), graph_call!(erase(handle)))
+    })
+}
+
 /// Reads nodes in input order, preserving duplicates and Null for missing IDs.
 #[unsafe(no_mangle)]
 pub extern "C" fn ze_store_get_nodes(

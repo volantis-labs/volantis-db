@@ -209,6 +209,10 @@ impl ArtifactFrame<'_> {
             file_checksum: self.file_checksum,
         }
     }
+    pub(crate) const fn block_count(&self) -> usize {
+        self.count
+    }
+
     /// Returns one directory reference.
     pub fn reference(&self, index: usize) -> Result<PhysicalRef, FormatError> {
         if index >= self.count {

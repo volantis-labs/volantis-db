@@ -311,6 +311,8 @@ class Store {
     if (typeof automatic !== 'boolean' || !Number.isSafeInteger(bytes) || bytes < 1048576) graphInvalid('invalid maintenance policy');
     return callNative(() => this._native.graphSetMaintenancePolicy(automatic, bytes));
   }
+  graphErase() { requireGraph(); return callNative(() => this._native.graphErase()); }
+  async graphEraseAsync() { requireGraph(); try { await this._native.graphEraseAsync(); } catch (error) { throw translateError(error); } }
   graphMaintain(options = {}) { requireGraph(); graphObject(options, ['cancelToken', 'deadlineNs'], 'maintenance options'); return callNative(() => this._native.graphMaintain(graphControl(options))); }
   async graphMaintainAsync(options = {}) { requireGraph(); graphObject(options, ['signal', 'cancelToken', 'deadlineNs'], 'maintenance options'); try { return await withSignal(options.signal, token => this._native.graphMaintainAsync(graphControl(options, token))); } catch (error) { throw translateError(error); } }
   static graphSupported() { return binding.graphSupported === true && (process.platform !== 'darwin' || Number.parseInt(os.release(), 10) >= 23); }
@@ -952,6 +954,10 @@ class TextStore {
   delete(ids) { return callNative(() => this._native.textDelete(ids)); }
   async deleteAsync(ids) {
     try { return await this._native.textDeleteAsync(ids); } catch (error) { throw translateError(error); }
+  }
+  erase() { return callNative(() => this._native.textErase()); }
+  async eraseAsync() {
+    try { await this._native.textEraseAsync(); } catch (error) { throw translateError(error); }
   }
   maintain(budget = {}) { return callNative(() => this._native.textMaintain(budget)); }
   async maintainAsync(budget = {}) {

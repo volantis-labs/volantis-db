@@ -73,6 +73,11 @@ pub struct DurabilityPolicy {
 }
 
 impl DurabilityPolicy {
+    pub(crate) const FULL: Self = Self {
+        data_file: SyncRequirement::Sync(SyncKind::Full),
+        directory: SyncRequirement::Sync(SyncKind::Full),
+    };
+
     /// Resolves one mode/tier pair without compatibility fallback.
     pub const fn new(
         mode: DurabilityMode,

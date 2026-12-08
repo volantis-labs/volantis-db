@@ -835,7 +835,7 @@ fn checkpoint_current_inner(
         wal.truncate_absorbed(
             store.vfs.as_ref(),
             &store.directory,
-            store.durability_policy,
+            store.graph_storage_durability(),
             crate::wal::LogSeq::new(document_mark),
         )?;
     }
@@ -922,7 +922,12 @@ fn checkpoint_manifest_locked(
         };
     let mut publication = wal.manifest_publication()?;
     publication
-        .commit_manifest(vfs, &store.directory, &manifest, store.durability_policy)
+        .commit_manifest(
+            vfs,
+            &store.directory,
+            &manifest,
+            store.graph_storage_durability(),
+        )
         .map_err(crate::lifecycle::StoreError::Manifest)?;
     let failure_path = store.directory.join(crate::manifest::io::MANIFEST_FILE);
     let mut snapshot =
@@ -1736,6 +1741,7 @@ pub(super) fn prepare_maintenance_transition<'p, 'a, 'b, S, F, C>(
     lease: &'p NativeReadLease,
     objects: &'p PreparedObjects<'a, 'b, S, F>,
     consolidated: &ConsolidationOutcome,
+    erase: bool,
     durable: Option<PreparedDurableSpill>,
     _catalog: &C,
     inventory: &'p [InventoryChange],
@@ -1982,7 +1988,11 @@ where
         commit_state(admitted),
         Envelope {
             batch,
-            kind: EnvelopeKind::Maintenance,
+            kind: if erase {
+                EnvelopeKind::Erasure
+            } else {
+                EnvelopeKind::Maintenance
+            },
             changes: changes.as_slice(),
             state,
         },
@@ -2285,6 +2295,7 @@ fn protect_and_commit_with_documents(
         });
     }
     let directory = transition.admitted.directory();
+    let policy = store.graph_storage_durability();
     for artifact in transition.artifacts {
         let path = crate::property_graph::storage::allocation::artifact_path(
             directory,
@@ -2297,9 +2308,7 @@ fn protect_and_commit_with_documents(
             .map_err(|source| io(&path, source))?;
         record(W::ArtifactWrites, 1);
         record(W::ArtifactBytesWritten, artifact.bytes.len() as u64);
-        if let crate::lifecycle::durability::SyncRequirement::Sync(kind) =
-            store.durability_policy.data_file_sync()
-        {
+        if let crate::lifecycle::durability::SyncRequirement::Sync(kind) = policy.data_file_sync() {
             if kind == crate::vfs::SyncKind::Full {
                 record(W::FullSyncAttempts, 1);
             }
@@ -2313,9 +2322,7 @@ fn protect_and_commit_with_documents(
             }
         }
     }
-    if let crate::lifecycle::durability::SyncRequirement::Sync(kind) =
-        store.durability_policy.directory_sync()
-    {
+    if let crate::lifecycle::durability::SyncRequirement::Sync(kind) = policy.directory_sync() {
         record(W::DirectorySyncAttempts, 1);
         transition
             .admitted
@@ -2373,7 +2380,21 @@ fn protect_and_commit_with_documents(
         .map(|(op, bytes)| (*op, bytes.as_slice()))
         .collect::<Vec<_>>();
     let before_io = wal.io_work();
-    let result = wal.commit_many(&record_refs);
+    let result = wal.commit_many(&record_refs).and_then(|range| {
+        // An erase can strengthen a derived store's existing WAL handle.
+        // Keep that handle's ordinary policy after this publication.
+        if policy != store.durability_policy {
+            transition
+                .admitted
+                .vfs()
+                .sync(&failure_path, crate::vfs::SyncKind::Full)
+                .map_err(|source| crate::lifecycle::StoreError::Io {
+                    path: failure_path.clone(),
+                    source,
+                })?;
+        }
+        Ok(range)
+    });
     let after_io = wal.io_work();
     for (index, kind) in [
         W::WalAppends,
@@ -3478,7 +3499,7 @@ impl crate::lifecycle::Store {
         )
     }
 
-    fn checkpoint_native_graph_with_documents(
+    pub(super) fn checkpoint_native_graph_with_documents(
         &self,
         control: &crate::lifecycle::QueryControl,
         seal_documents: bool,

@@ -281,7 +281,7 @@ pub(crate) fn envelope_size(
     for change in envelope.changes {
         r.charge(1)?;
         match (envelope.kind, change) {
-            (EnvelopeKind::Maintenance, Change::Mutation(_))
+            (EnvelopeKind::Maintenance | EnvelopeKind::Erasure, Change::Mutation(_))
             | (EnvelopeKind::Mutation, Change::ReclaimIntent(_) | Change::ReclaimComplete(_)) => {
                 return Err(WalError::Participant);
             }
@@ -340,6 +340,7 @@ fn envelope_write(
                 match v.kind {
                     EnvelopeKind::Mutation => 1,
                     EnvelopeKind::Maintenance => 2,
+                    EnvelopeKind::Erasure => 3,
                 },
                 r,
             )?;

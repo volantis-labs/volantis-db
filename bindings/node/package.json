@@ -1,6 +1,6 @@
 {
   "name": "volantis-db",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "In-process vector, text and graph search for macOS and Windows x64",
   "license": "GPL-3.0-only",
   "repository": {

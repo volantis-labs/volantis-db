@@ -176,6 +176,10 @@ impl Store {
         cancel: Option<&CancelToken>,
         vfs: &dyn Vfs,
     ) -> Result<u64, StoreError> {
+        #[cfg(feature = "graph-cypher")]
+        let policy = self.graph_storage_durability();
+        #[cfg(not(feature = "graph-cypher"))]
+        let policy = self.durability_policy;
         let mut publication = writer.manifest_publication()?;
         let absorbed_through = writer.durable_end();
         let current = active.as_ref().ok_or(StoreError::Closed)?;
@@ -279,12 +283,12 @@ impl Store {
                     .map(|bytes| SegmentPostings { bytes }),
                 vector_rows: compact.as_ref().map(|compact| compact.rows.as_slice()),
             },
-            self.durability_policy,
+            policy,
         );
         let mut meta = match written {
             Ok(meta) => meta,
             Err(error) => {
-                cleanup_uncommitted_segment(vfs, &self.directory, id, self.durability_policy)?;
+                cleanup_uncommitted_segment(vfs, &self.directory, id, policy)?;
                 return Err(StoreError::Segment(error));
             }
         };
@@ -327,7 +331,7 @@ impl Store {
                     epoch_alias: manifest.epoch_alias,
                     schema: manifest.schema,
                 },
-                self.durability_policy,
+                policy,
             )
             .map_err(StoreError::Manifest)?;
         let remapped = {
@@ -364,12 +368,7 @@ impl Store {
         writer.retire_visible_through(LogSeq::new(absorbed_through))?;
         // Both watermarks above are at the durable end, so the log can
         // shrink to a header; without this wal.ze grows for the store's life.
-        writer.truncate_absorbed(
-            vfs,
-            &self.directory,
-            self.durability_policy,
-            LogSeq::new(absorbed_through),
-        )?;
+        writer.truncate_absorbed(vfs, &self.directory, policy, LogSeq::new(absorbed_through))?;
         Ok(generation)
     }
 }

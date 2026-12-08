@@ -1953,6 +1953,7 @@ pub struct DirectoryMutation<V> {
     root: DirectoryRoot,
     generation: GraphGeneration,
     validator: V,
+    erase_fence_keys: bool,
 }
 impl<V> DirectoryMutation<V> {
     /// Bind a validator to the exact original root and intended generation.
@@ -1961,7 +1962,13 @@ impl<V> DirectoryMutation<V> {
             root,
             generation,
             validator,
+            erase_fence_keys: false,
         }
+    }
+
+    pub(crate) fn erasing_fence_keys(mut self) -> Self {
+        self.erase_fence_keys = self.root.kind == TreeKind::KeyFences;
+        self
     }
 }
 struct OpaqueValues;
@@ -2187,6 +2194,53 @@ fn emit_many<'a>(
     Ok(pages)
 }
 
+fn copy_overflow_key<'a>(
+    store: &mut impl BlockSink,
+    root: DirectoryRoot,
+    generation: GraphGeneration,
+    key: Key<'a>,
+    resources: &mut TreeResources<'_>,
+) -> Result<Key<'a>, TreeError> {
+    if let Key::Overflow { .. } = key {
+        let mut bytes = resources.copied_span_buffer(keys::length(key)?)?;
+        keys::copy(store, root, key, bytes.as_mut_slice(), resources)?;
+        let copy = super::super::payload::prepare_payload(
+            store,
+            root.store,
+            generation,
+            BlockKind::OverflowKey,
+            bytes.as_slice(),
+            resources,
+        )?;
+        return Ok(Key::Overflow {
+            logical_length: copy.len(),
+            reference: copy.reference(),
+        });
+    }
+    Ok(key)
+}
+
+fn first_fence_key(
+    store: &mut impl BlockSink,
+    root: DirectoryRoot,
+    generation: GraphGeneration,
+    mut reference: PhysicalRef,
+    resources: &mut TreeResources<'_>,
+) -> Result<Separator, TreeError> {
+    let target = DirectoryRoot { generation, ..root };
+    let mut bytes = [0_u8; PAGE_BYTES];
+    loop {
+        let header = copy_page(store, target, reference, &mut bytes, resources)?;
+        match owned_page_cell(&bytes, header, 0)? {
+            Cell::Branch { child, .. } => reference = child,
+            Cell::Leaf { key, .. } => {
+                let key = copy_overflow_key(store, target, generation, key, resources)?;
+                return Separator::new(key);
+            }
+        }
+    }
+}
+
 struct BulkEdit<'a, 's, V> {
     mutation: DirectoryMutation<V>,
     scratch: &'s mut TreeScratch<'a>,
@@ -2327,6 +2381,19 @@ impl<V> BulkEdit<'_, '_, V> {
             if !changed {
                 return retained_bulk_page(reference, resources);
             }
+            if self.mutation.erase_fence_keys {
+                for cell in &mut cells.values {
+                    if let Cell::Leaf { key, .. } = cell {
+                        *key = copy_overflow_key(
+                            store,
+                            root,
+                            self.mutation.generation,
+                            *key,
+                            resources,
+                        )?;
+                    }
+                }
+            }
             return emit_many(
                 store,
                 root,
@@ -2443,10 +2510,36 @@ impl<V> BulkEdit<'_, '_, V> {
         if let Some(last) = children.values.last_mut() {
             last.upper = None;
         }
-        for child in &children.values {
+        let mut children_bounds = BulkBuffer::new(
+            if self.mutation.erase_fence_keys {
+                children.values.len().saturating_sub(1)
+            } else {
+                0
+            },
+            resources,
+        )?;
+        if self.mutation.erase_fence_keys {
+            // Old exclusive separators may contain retired application keys.
+            // Retain each right child's current minimum in rewritten pages.
+            for next in children.values.iter().skip(1) {
+                children_bounds.push(first_fence_key(
+                    store,
+                    root,
+                    self.mutation.generation,
+                    next.reference,
+                    resources,
+                )?)?;
+            }
+        }
+        for (index, child) in children.values.iter().enumerate() {
             resources.step(1)?;
+            let upper = if self.mutation.erase_fence_keys {
+                children_bounds.values.get(index)
+            } else {
+                child.upper.as_ref()
+            };
             cells.push(Cell::Branch {
-                upper: child.upper.as_ref().map(Separator::key).transpose()?,
+                upper: upper.map(Separator::key).transpose()?,
                 child: child.reference,
             })?;
         }

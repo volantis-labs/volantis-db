@@ -2390,6 +2390,7 @@ fn allocate_retained_buffers(
 }
 
 pub(crate) struct StoreWal {
+    open_policy: DurabilityPolicy,
     writer: Arc<WalWriter>,
     retained: AccountedCounter,
 }
@@ -2533,6 +2534,7 @@ impl StoreWal {
         let writer = WalWriter::create_store_wal(vfs, directory, path, LogSeq::new(1), policy)
             .map_err(StoreError::WalWrite)?;
         Ok(Self {
+            open_policy: policy,
             writer: Arc::new(writer),
             retained: AccountedCounter::new(accounting, AllocationComponent::Wal)?,
         })
@@ -2556,6 +2558,7 @@ impl StoreWal {
         let mut retained = AccountedCounter::new(accounting, AllocationComponent::Wal)?;
         retained.set(writer.stats().map_err(StoreError::WalWrite)?.retained_bytes)?;
         Ok(Self {
+            open_policy: policy,
             writer: Arc::new(writer),
             retained,
         })
@@ -2804,8 +2807,8 @@ impl StoreWal {
                 path: path.clone(),
                 source,
             })?;
-        let replacement =
-            WalWriter::resume(vfs, &path, recovered, policy).map_err(StoreError::WalWrite)?;
+        let replacement = WalWriter::resume(vfs, &path, recovered, publication.wal.open_policy)
+            .map_err(StoreError::WalWrite)?;
         let replacement = Arc::new(replacement);
         publication.publication.writer = PublicationWriter::Shared(Arc::clone(&replacement));
         publication.wal.writer = replacement;

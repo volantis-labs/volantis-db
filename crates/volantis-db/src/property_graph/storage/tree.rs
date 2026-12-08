@@ -87,9 +87,13 @@ impl FramedPage<'_> {
     pub const fn header(&self) -> PageHeader {
         self.header
     }
+    pub(crate) fn cell_count(&self) -> Result<usize, FormatError> {
+        Ok(frame::read_u32("graph page", self.bytes, 12)? as usize)
+    }
+
     /// Returns a structurally checked cell; overflow ordering remains unresolved.
     pub fn cell(&self, index: usize) -> Result<Cell<'_>, FormatError> {
-        let count = frame::read_u32("graph page", self.bytes, 12)? as usize;
+        let count = self.cell_count()?;
         if index >= count {
             return Err(invalid("page cell index out of range"));
         }

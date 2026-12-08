@@ -7,6 +7,7 @@ ze_error_code (*limited_cypher_graph)(ze_handle, const ZeGraphCypherRequest *, u
 
 ze_error_code (*open_graph_rules)(const ZeGraphOpenRequest *, const ZeGraphRelationshipType *, size_t, ze_handle *) = ze_store_create_with_relationship_types;
 
+ze_error_code (*erase_graph)(ze_handle) = ze_store_graph_erase;
 ze_error_code (*maintain_graph)(ze_handle, const ZeGraphControl *, ZeGraphMaintainReport *) = ze_store_graph_maintain;
 ze_error_code (*graph_maintenance_policy)(ze_handle, const ZeGraphMaintenancePolicy *) = ze_store_set_graph_maintenance_policy;
 _Static_assert(sizeof(ZeGraphMaintenancePolicy) == 16, "maintenance policy size");

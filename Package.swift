@@ -20,9 +20,9 @@ let useLocalXCFramework = environment["ZE_USE_LOCAL_XCFRAMEWORK"] == "1"
 // fails the release when this literal disagrees with the archive it attaches,
 // and prints the value to pin. `scripts/xcframework/build.sh` only reports a
 // local mismatch.
-let binaryChecksum = "d9d2b3d6816edc3d7ddba38a3d882c225a602399c42e85e8d3d3d162946bf346" // ze:xcframework-checksum
+let binaryChecksum = "62b37f040ce8ae707a0b214a91b087dda7063a906ef2ae285a68b90429a75b63" // ze:xcframework-checksum
 
-let graphBinaryChecksum = "9772761ecea6983e3f0904c3e8f78cb6aac77ee7d684273193b028934ed1a8b8" // ze:graph-xcframework-checksum
+let graphBinaryChecksum = "b8125071e44433a4a14a9238d83b00e8dfeefd9a6731249ba3fb893905e54d5d" // ze:graph-xcframework-checksum
 
 // Framework discovery uses the framework's name; preserve the public C import
 // through a source re-export when selecting the dynamic full artifact.
@@ -44,8 +44,8 @@ if useLocalFFI {
     cTarget = .binaryTarget(
         name: binaryTargetName,
         url: graph
-            ? "https://github.com/volantis-labs/volantis-db/releases/download/v0.1.0/VolantisDBGraph.xcframework.zip"
-            : "https://github.com/volantis-labs/volantis-db/releases/download/v0.1.0/VolantisDB.xcframework.zip",
+            ? "https://github.com/volantis-labs/volantis-db/releases/download/v0.1.1/VolantisDBGraph.xcframework.zip"
+            : "https://github.com/volantis-labs/volantis-db/releases/download/v0.1.1/VolantisDB.xcframework.zip",
         checksum: graph ? graphBinaryChecksum : binaryChecksum
     )
 }

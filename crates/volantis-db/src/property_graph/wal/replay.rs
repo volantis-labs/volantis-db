@@ -423,6 +423,7 @@ impl<'a> Replay<'a> {
         let kind = match rd.u8(r)? {
             1 => EnvelopeKind::Mutation,
             2 => EnvelopeKind::Maintenance,
+            3 => EnvelopeKind::Erasure,
             _ => return Err(WalError::Unsupported),
         };
         rd.zero(7, r)?;
@@ -480,7 +481,7 @@ impl<'a> Replay<'a> {
             if !(2..=5).contains(&change.kind) {
                 return Err(WalError::Malformed);
             }
-            if (kind == EnvelopeKind::Maintenance && change.kind == 2)
+            if (kind != EnvelopeKind::Mutation && change.kind == 2)
                 || (kind == EnvelopeKind::Mutation && change.kind >= 4)
             {
                 return Err(WalError::Participant);

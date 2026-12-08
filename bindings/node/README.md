@@ -627,6 +627,14 @@ and reader drain timeout. Graph maintenance uses `graphMaintain()` /
 `graphMaintainAsync()`. Configure it explicitly with `graphSetMaintenancePolicy`
 and `{autoReclaim, reclaimAfterBytes}`; document `maintain()` retains its behavior.
 
+After logical deletion, call `graphErase()` or await `graphEraseAsync()` to
+physically remove deleted graph records, including detached relationships, and
+their application keys from the namespace's files. Erasure also purges
+document IDs with no live row. Live IDs and revisions are preserved. After
+erasure, a previously deleted application key can be created again with a new
+graph ID. Close snapshot views before invoking erasure. Writable open completes
+an interrupted erase once its intent is durable.
+
 Mutations are keyed by `(namespace, key)` with positive unsigned 64-bit bigint
 revisions. Exact retries report `Replayed`. `put` replaces the full image and
 requires `expectedId`; `delete` also requires `expectedId` (node deletion accepts
@@ -691,6 +699,10 @@ after writes when first-query latency matters. Prefer the async method to
 keep Wallflower's event loop free.
 
 ## TextStore (macOS)
+
+After `TextStore.delete(ids)`, call `erase()` or await `eraseAsync()` to
+physically remove deleted chunks. A writable reopen completes a recorded
+purge after interruption.
 
 `TextStore` and embedded namespaces embed text locally and search dense,
 lexical or hybrid legs. On Apple silicon (macOS 13.0 or later) the arm64

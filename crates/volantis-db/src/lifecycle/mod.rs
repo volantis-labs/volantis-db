@@ -3613,6 +3613,10 @@ impl Store {
             publication.complete();
         }
         if repair_before_purge {
+            #[cfg(feature = "graph-cypher")]
+            store
+                .prepare_graph_erase_recovery()
+                .map_err(native_graph::recovery::store_error)?;
             // Graph folds must not absorb unrepaired sealed deletes.
             store.recover_sealed_tombstones(&sealed_tombstones)?;
         }
@@ -3649,6 +3653,12 @@ impl Store {
             .map_err(|error| StoreError::PurgeRecovery {
                 detail: error.to_string(),
             })?;
+        #[cfg(feature = "graph-cypher")]
+        if repair_before_purge {
+            store
+                .recover_pending_graph_erase()
+                .map_err(native_graph::recovery::store_error)?;
+        }
         if !repair_before_purge {
             // Preserve main's exact graph-free generation, bytes and refusals.
             store.recover_sealed_tombstones(&sealed_tombstones)?;

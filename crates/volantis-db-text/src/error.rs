@@ -28,6 +28,8 @@ pub enum TextError {
     },
     /// Core ingest rejected a generated mutation.
     Ingest(volantis_db::ingest::IngestError),
+    /// Durable erasure of deleted chunks failed.
+    Purge(volantis_db::ingest::PurgeError),
     /// Core sealing rejected a generated boundary.
     Seal(volantis_db::lifecycle::StoreError),
     /// Core vector query failed.
@@ -61,6 +63,7 @@ impl std::fmt::Display for TextError {
                 write!(formatter, "{stage} pipeline failed: {detail}")
             }
             Self::Ingest(error) => error.fmt(formatter),
+            Self::Purge(error) => error.fmt(formatter),
             Self::Seal(error) | Self::Store(error) => error.fmt(formatter),
             Self::Query(error) => error.fmt(formatter),
             Self::Lexical(error) => error.fmt(formatter),
@@ -78,6 +81,7 @@ impl std::error::Error for TextError {
             Self::Bundle(error) => Some(error),
             Self::Runtime(error) => Some(error),
             Self::Ingest(error) => Some(error),
+            Self::Purge(error) => Some(error),
             Self::Seal(error) | Self::Store(error) => Some(error),
             Self::Query(error) => Some(error),
             Self::Lexical(error) => Some(error),

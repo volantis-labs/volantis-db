@@ -6,7 +6,7 @@ consumers use the checksum-pinned XCFramework binary target in the root
 `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/volantis-labs/volantis-db", from: "0.1.0")
+.package(url: "https://github.com/volantis-labs/volantis-db", from: "0.1.1")
 ```
 
 Local source builds set `ZE_USE_LOCAL_FFI=1` after building the release FFI

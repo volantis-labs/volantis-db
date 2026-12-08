@@ -23,9 +23,9 @@ text = ["dep:volantis-db-text"]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 
 [dependencies]
-volantis-db = { path = "../volantis-db", version = "=0.1.0" }
-volantis-db-cypher = { path = "../volantis-db-cypher", version = "=0.1.0", optional = true }
-volantis-db-text = { path = "../volantis-db-text", version = "=0.1.0", optional = true }
+volantis-db = { path = "../volantis-db", version = "=0.1.1" }
+volantis-db-cypher = { path = "../volantis-db-cypher", version = "=0.1.1", optional = true }
+volantis-db-text = { path = "../volantis-db-text", version = "=0.1.1", optional = true }
 
 # loom is compiled only under `--cfg loom`, the model-checking build of the
 # handle state machine (task 22 phase 3). It never enters a default build.
@@ -33,8 +33,8 @@ volantis-db-text = { path = "../volantis-db-text", version = "=0.1.0", optional 
 loom = "=0.7.2"
 
 [dev-dependencies]
-volantis-db-adversarial-oracle = { path = "../../tests/adversarial-oracle", version = "=0.1.0" }
-volantis-db = { path = "../volantis-db", version = "=0.1.0", features = ["test-seams"] }
+volantis-db-adversarial-oracle = { path = "../../tests/adversarial-oracle", version = "=0.1.1" }
+volantis-db = { path = "../volantis-db", version = "=0.1.1", features = ["test-seams"] }
 tempfile.workspace = true
 
 [[test]]
@@ -66,4 +66,4 @@ name = "ffi_graph_full"
 required-features = ["graph-cypher"]
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
-volantis-db-text = { path = "../volantis-db-text", version = "=0.1.0", features = ["test-support"] }
+volantis-db-text = { path = "../volantis-db-text", version = "=0.1.1", features = ["test-support"] }

@@ -16,8 +16,8 @@ text = ["dep:volantis-db-text"]
 libc.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-volantis-db = { path = "../volantis-db", version = "=0.1.0", features = ["benchmark-kernels"] }
-volantis-db-text = { path = "../volantis-db-text", version = "=0.1.0", optional = true }
+volantis-db = { path = "../volantis-db", version = "=0.1.1", features = ["benchmark-kernels"] }
+volantis-db-text = { path = "../volantis-db-text", version = "=0.1.1", optional = true }
 
 [dev-dependencies]
 criterion.workspace = true

@@ -858,6 +858,26 @@ napi_value GraphMaintain(napi_env env, napi_callback_info info) {
   });
 }
 
+template <bool Async = false>
+napi_value GraphErase(napi_env env, napi_callback_info info) {
+  return GGuard(env, [&]() {
+    napi_value receiver;
+    size_t argc = 0;
+    GCheck(env, napi_get_cb_info(env, info, &argc, nullptr, &receiver, nullptr));
+    const auto handle = GHandle(env, receiver);
+    return RunNative<Async>(
+        env, receiver, handle, [handle]() { return ze_store_graph_erase(handle); },
+        [env](ze_error_code status, const std::string &message) {
+          if (status != ZE_OK)
+            return ThrowWorkerError(env, status, message);
+          napi_value result;
+          if (napi_get_undefined(env, &result) != napi_ok)
+            return static_cast<napi_value>(nullptr);
+          return result;
+        });
+  });
+}
+
 #include "graph_plan.inc"
 napi_value StoreEnableGraph(napi_env env, napi_callback_info info) {
   return GGuard(env, [&]() -> napi_value {

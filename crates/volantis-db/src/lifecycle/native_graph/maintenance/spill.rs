@@ -496,7 +496,7 @@ impl<'a, 'm> NativeSpillWriter<'a, 'm> {
             self.lease.bundle().directory(),
             &path,
             bytes.as_slice(),
-            self.store.durability_policy,
+            self.store.graph_storage_durability(),
         )?;
         self.disk_bytes = next_disk_bytes;
         self.created_objects = self

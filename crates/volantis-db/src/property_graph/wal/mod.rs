@@ -132,6 +132,8 @@ pub enum EnvelopeKind {
     Mutation,
     /// Physical replacement, inventory, or reclamation bookkeeping.
     Maintenance,
+    /// Physical maintenance with permission to forget dead application keys.
+    Erasure,
 }
 /// Complete immutable object descriptor, independent of reachability.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

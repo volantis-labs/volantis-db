@@ -38,6 +38,7 @@ impl FfiError {
                 ZeErrorCode::ZeErrInvalidArgument
             }
             TextError::Ingest(error) => Self::ingest(error).code,
+            TextError::Purge(error) => Self::purge(error).code,
             TextError::Seal(error) | TextError::Store(error) => Self::store(error).code,
             TextError::Query(error) => Self::query(error).code,
             TextError::Lexical(error) => Self::lexical(error).code,
@@ -151,6 +152,7 @@ impl FfiError {
 
     fn ingest_code(error: &volantis_db::ingest::IngestError) -> ZeErrorCode {
         use volantis_db::ingest::IngestError;
+        #[allow(unreachable_patterns)]
         match error {
             #[cfg(feature = "graph-cypher")]
             IngestError::Graph(error) => {
@@ -183,6 +185,9 @@ impl FfiError {
             | IngestError::Tokenizer(_)
             | IngestError::Columns(_)
             | IngestError::Payload(_) => ZeErrorCode::ZeErrInvalidArgument,
+            // The workspace can enable dependency graph features without enabling this ABI's graph surface.
+            #[cfg(not(feature = "graph-cypher"))]
+            _ => ZeErrorCode::ZeErrInternal,
         }
     }
 
@@ -229,6 +234,7 @@ impl FfiError {
         use volantis_db::ingest::PurgeError;
 
         let message = error.to_string();
+        #[allow(unreachable_patterns)]
         let code = match error {
             PurgeError::Store(error) => Self::store(error).code,
             #[cfg(feature = "graph-cypher")]
@@ -240,6 +246,8 @@ impl FfiError {
             | PurgeError::IntentDecode(_)
             | PurgeError::WalRewriteWouldDropAcked { .. } => ZeErrorCode::ZeErrCorrupt,
             PurgeError::WalPayload(_) => ZeErrorCode::ZeErrInvalidArgument,
+            #[cfg(not(feature = "graph-cypher"))]
+            _ => ZeErrorCode::ZeErrInternal,
         };
         Self::new(code, message)
     }
@@ -261,6 +269,7 @@ impl FfiError {
         use volantis_db::tier::MaintenanceError;
 
         let message = error.to_string();
+        #[allow(unreachable_patterns)]
         let code = match error {
             MaintenanceError::Store(error) => Self::store(error).code,
             MaintenanceError::Parameters(_) => ZeErrorCode::ZeErrInvalidArgument,
@@ -272,6 +281,8 @@ impl FfiError {
                 crate::graph_abi::store_error(&error, false).code
             }
             MaintenanceError::ArithmeticOverflow => ZeErrorCode::ZeErrInternal,
+            #[cfg(not(feature = "graph-cypher"))]
+            _ => ZeErrorCode::ZeErrInternal,
         };
         Self::new(code, message)
     }

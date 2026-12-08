@@ -1183,7 +1183,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "volantis-db"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "criterion",
  "libc",
@@ -1198,11 +1198,11 @@ dependencies = [
 
 [[package]]
 name = "volantis-db-adversarial-oracle"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "volantis-db-bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "criterion",
  "libc",
@@ -1214,14 +1214,14 @@ dependencies = [
 
 [[package]]
 name = "volantis-db-cypher"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "volantis-db",
 ]
 
 [[package]]
 name = "volantis-db-ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "loom",
  "tempfile",
@@ -1233,7 +1233,7 @@ dependencies = [
 
 [[package]]
 name = "volantis-db-text"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cc",
  "libc",
@@ -1249,7 +1249,7 @@ dependencies = [
 
 [[package]]
 name = "volantis-db-workspace-tests"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proptest",
  "rand",

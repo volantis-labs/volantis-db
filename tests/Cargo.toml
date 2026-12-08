@@ -1,6 +1,6 @@
 [package]
 name = "volantis-db-workspace-tests"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
@@ -43,12 +43,12 @@ proptest.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
 tempfile.workspace = true
-volantis-db-adversarial-oracle = { path = "adversarial-oracle", version = "=0.1.0" }
-volantis-db = { path = "../crates/volantis-db", version = "=0.1.0", features = ["benchmark-kernels", "test-seams"] }
-volantis-db-bench = { path = "../crates/volantis-db-bench", version = "=0.1.0" }
-volantis-db-ffi = { path = "../crates/volantis-db-ffi", version = "=0.1.0", features = ["abi-panic-probe"] }
+volantis-db-adversarial-oracle = { path = "adversarial-oracle", version = "=0.1.1" }
+volantis-db = { path = "../crates/volantis-db", version = "=0.1.1", features = ["benchmark-kernels", "test-seams"] }
+volantis-db-bench = { path = "../crates/volantis-db-bench", version = "=0.1.1" }
+volantis-db-ffi = { path = "../crates/volantis-db-ffi", version = "=0.1.1", features = ["abi-panic-probe"] }
 
-volantis-db-cypher = { path = "../crates/volantis-db-cypher", version = "=0.1.0", optional = true }
+volantis-db-cypher = { path = "../crates/volantis-db-cypher", version = "=0.1.1", optional = true }
 
 [[test]]
 name = "graph_fixture"
@@ -96,4 +96,4 @@ path = "graph_workload_cli.rs"
 required-features = ["graph-cypher"]
 
 [dev-dependencies]
-volantis-db = { path = "../crates/volantis-db", version = "=0.1.0", features = ["test-seams"] }
+volantis-db = { path = "../crates/volantis-db", version = "=0.1.1", features = ["test-seams"] }

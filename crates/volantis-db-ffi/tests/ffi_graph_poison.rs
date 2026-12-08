@@ -121,6 +121,7 @@ fn ze241_every_graph_handle_export_poisons_its_owner() {
         "ze_store_get_relationships",
         "ze_store_graph_resources",
         "ze_store_graph_maintain",
+        "ze_store_graph_erase",
         "ze_store_set_graph_maintenance_policy",
     ] {
         let mut store = GraphTestStore::create();
@@ -154,6 +155,7 @@ fn ze241_every_graph_handle_export_poisons_its_owner() {
             "ze_store_graph_resources" => {
                 ze_store_graph_resources(store.handle, std::ptr::null_mut())
             }
+            "ze_store_graph_erase" => ze_store_graph_erase(store.handle),
             "ze_store_graph_maintain" => {
                 ze_store_graph_maintain(store.handle, std::ptr::null(), std::ptr::null_mut())
             }

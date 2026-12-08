@@ -1730,6 +1730,7 @@ fn ze241_every_graph_export_has_an_explicit_handle_policy() {
         "ze_store_get_relationships",
         "ze_store_graph_resources",
         "ze_store_graph_maintain",
+        "ze_store_graph_erase",
         "ze_store_set_graph_maintenance_policy",
     ];
     let exceptions = [

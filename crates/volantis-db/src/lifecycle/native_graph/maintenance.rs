@@ -748,6 +748,7 @@ fn prepare_durable_proof<'m>(
     control: &crate::lifecycle::QueryControl,
     resources: &mut crate::property_graph::storage::tree::directory::TreeResources<'m>,
     budget: Option<&NativeMaintenanceBudget>,
+    erasure: Option<Erasure<'_>>,
 ) -> Result<PreparedReclaimProof<'m>, NativeGraphError> {
     let capture = store.capture_native_read_roots()?;
     let admitted = admission.lease.bundle();
@@ -968,9 +969,14 @@ fn prepare_durable_proof<'m>(
         Ok(value) => value,
         Err(error) => return Err(spill_error(&writer, error)),
     } {}
-    let drain = crate::property_graph::storage::consolidation::select_drain(
+    let drain = crate::property_graph::storage::consolidation::select_drain_targeted(
         census.as_mut_slice(),
         relocation_bytes,
+        match erasure {
+            Some(Erasure::Drain(targets)) => Some(targets),
+            Some(Erasure::Sweep) => Some(&[]),
+            None => None,
+        },
         storage,
     )?;
     let pending_page_relocations =
@@ -978,6 +984,7 @@ fn prepare_durable_proof<'m>(
             current_source,
             admitted.roots(),
             drain.as_slice(),
+            erasure.is_some(),
             storage,
             resources,
         )?;
@@ -1593,7 +1600,7 @@ fn resume_pending_reclaim(
         return Err(error);
     }
     if let crate::lifecycle::durability::SyncRequirement::Sync(kind) =
-        store.durability_policy.directory_sync()
+        store.graph_storage_durability().directory_sync()
     {
         admitted
             .vfs()
@@ -1629,6 +1636,7 @@ fn resume_pending_reclaim(
         reclaimed_bytes,
         removed_bytes,
         already_missing,
+        erasure_sweep: None,
     };
     #[cfg(any(test, feature = "test-seams"))]
     QUALIFICATION_RESUME_REPORT.with(|receipt| receipt.set(Some(report)));
@@ -1860,6 +1868,7 @@ fn retire_completed_reclaim(
         reclaimed_bytes: 0,
         removed_bytes: 0,
         already_missing: 0,
+        erasure_sweep: None,
     })
 }
 
@@ -1874,6 +1883,7 @@ pub(crate) struct NativeMaintenanceReport {
     pub(crate) reclaimed_bytes: u64,
     pub(crate) removed_bytes: u64,
     pub(crate) already_missing: u64,
+    pub(super) erasure_sweep: Option<usize>,
 }
 
 // Open-time recovery consumes the maintenance return internally. Keep its
@@ -1973,6 +1983,29 @@ pub(super) fn commit_with_limits(
     limits: MaintenanceLimits,
     budget: Option<&NativeMaintenanceBudget>,
 ) -> Result<NativeMaintenanceReport, NativeGraphError> {
+    commit_step(store, admission, control, limits, budget, None)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Erasure<'a> {
+    Sweep,
+    Drain(&'a [crate::property_graph::storage::artifact::ArtifactId]),
+}
+
+pub(super) fn commit_step(
+    store: &crate::lifecycle::Store,
+    admission: &NativeMaintenanceAdmission,
+    control: &crate::lifecycle::QueryControl,
+    mut limits: MaintenanceLimits,
+    budget: Option<&NativeMaintenanceBudget>,
+    erasure: Option<Erasure<'_>>,
+) -> Result<NativeMaintenanceReport, NativeGraphError> {
+    if matches!(erasure, Some(Erasure::Sweep)) {
+        limits.relocation_bytes = 0;
+    }
+    if matches!(erasure, Some(Erasure::Drain(_))) {
+        limits.sweep_limit = 0;
+    }
     if !limits.reclaim
         && (limits.relocation_bytes != 0 || limits.sweep_limit != 0 || limits.work.is_none())
     {
@@ -2015,6 +2048,7 @@ pub(super) fn commit_with_limits(
             reclaimed_bytes: 0,
             removed_bytes: 0,
             already_missing: 0,
+            erasure_sweep: None,
         });
     }
     let shared = GraphResources::from_store(store)?;
@@ -2067,7 +2101,7 @@ pub(super) fn commit_with_limits(
         drop(resources);
         drop(storage);
         let folded = store.admit_native_graph_maintenance()?;
-        return commit_with_limits(store, &folded, control, limits, budget);
+        return commit_step(store, &folded, control, limits, budget, erasure);
     }
     let (census, mut resources) = if limits.reclaim {
         let (census, resources) =
@@ -2115,6 +2149,7 @@ pub(super) fn commit_with_limits(
             control,
             &mut resources,
             budget,
+            erasure,
         )?)
     } else {
         None
@@ -2217,6 +2252,7 @@ pub(super) fn commit_with_limits(
         limits.relocation_bytes,
         limits.sweep_limit,
         &mut next_sweep,
+        erasure.is_some(),
         folded_inventory,
         proof
             .as_ref()
@@ -2319,6 +2355,7 @@ pub(super) fn commit_with_limits(
         &admission.lease,
         &objects,
         &consolidated,
+        erasure.is_some(),
         durable,
         &catalog,
         inventory.as_slice(),
@@ -2398,6 +2435,8 @@ pub(super) fn commit_with_limits(
         reclaimed_bytes: 0,
         removed_bytes: 0,
         already_missing: 0,
+        erasure_sweep: matches!(erasure, Some(Erasure::Sweep))
+            .then_some(consolidated.erased_fences),
     })
 }
 

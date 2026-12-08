@@ -699,6 +699,15 @@ pub(crate) fn maintain(
     })
 }
 
+pub(crate) fn erase(handle: ZeHandle) -> Result<(), FfiError> {
+    with_writer(handle, |access| {
+        access
+            .store
+            .graph_erase()
+            .map_err(|error| store_error(&error, false))
+    })
+}
+
 /// Converts bounded honest-pointer identity arrays before store admission.
 fn get_ids<A: Copy, B: TryFrom<A>>(pointer: *const A, count: usize) -> Result<Vec<B>, FfiError> {
     if count > 65_536 {

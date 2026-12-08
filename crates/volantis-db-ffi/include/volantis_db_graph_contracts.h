@@ -2910,6 +2910,11 @@ ze_error_code ze_store_graph_maintain(ze_handle handle,
                                       struct ZeGraphMaintainReport *out_report);
 
 /*
+ Finishes physical erasure of logically deleted graph records and keys.
+ */
+ze_error_code ze_store_graph_erase(ze_handle handle);
+
+/*
  Reads nodes in input order, preserving duplicates and Null for missing IDs.
  */
 ze_error_code ze_store_get_nodes(ze_handle handle,

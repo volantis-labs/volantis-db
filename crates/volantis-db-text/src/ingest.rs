@@ -1048,6 +1048,17 @@ impl TextStore {
         Ok(ack)
     }
 
+    /// Erases previously deleted chunks and waits for durable physical purge.
+    pub fn erase_deleted_text(&self) -> Result<(), TextError> {
+        let _versions = self.versions.lock().map_err(|_| TextError::Pipeline {
+            stage: "version registry",
+            detail: "mutex poisoned".to_owned(),
+        })?;
+        self.store
+            .erase_deleted_documents()
+            .map_err(TextError::Purge)
+    }
+
     /// Embeds and executes one dense, lexical, or hybrid text query.
     pub fn query_text(&self, text: &str, options: QueryOptions) -> Result<Vec<TextHit>, TextError> {
         self.query_text_controlled(text, options, QueryControl::Cancel(CancelToken::new()))
