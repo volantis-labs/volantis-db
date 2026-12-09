@@ -8,9 +8,10 @@ release and a compatible correction is a patch release.
 
 - Add durable physical erasure of deleted graph nodes, relationships, and
   application keys through the Rust, C, and Node APIs. Writable recovery
-  completes an interrupted erase. Live graph records keep their IDs and
-  revisions.
-- Add physical erasure for deleted standalone text chunks.
+  completes an interrupted erase. Erase rewrites only affected packs. Live
+  graph records keep their IDs and revisions.
+- Add physical erasure for deleted standalone text chunks and superseded
+  document text from old revisions.
 
 ## 0.1.0 - 2026-11-25
 
