@@ -9,8 +9,8 @@ use super::inventory::{
 use super::memory::{StorageBuffer, StorageMemory};
 use super::payload::{PayloadRef, prepare_stream};
 use super::records::{
-    NativeDirectoryValues, NodeRecordState, RecordCatalog, RecordInput, prepare_record_bound,
-    verify_node_state, verify_record,
+    EraseRecord, NativeDirectoryValues, NodeRecordState, RecordCatalog, RecordInput, erase_record,
+    prepare_record_bound, verify_node_state, verify_record,
 };
 use super::stream::PayloadSlice;
 use super::tree::Key;
@@ -89,6 +89,8 @@ pub(crate) struct ConsolidationOutcome<'m> {
     inventory_fold_root: super::tree::directory::DirectoryRoot,
     adoptions: StorageBuffer<'m, crate::property_graph::wal::InventoryChange>,
     pub(crate) erased_fences: usize,
+    pub(crate) swept_records: usize,
+    pub(crate) relocation_remaining: bool,
 }
 
 impl ConsolidationOutcome<'_> {
@@ -143,6 +145,7 @@ pub(crate) fn prepare_one_replacement<'lease, 'm, T, C>(
     sweep_limit: usize,
     resume: &mut SweepResume,
     erase: bool,
+    sweep_hidden: bool,
     inventory_fold: PreparedInventoryFold<'m>,
     pages: &[PageRelocation],
     reclaim_pending: &[crate::property_graph::wal::InventoryChange],
@@ -161,23 +164,26 @@ where
     let mut tree = TreeScratch::for_prepare(memory)?;
     let mut replaced_physical_refs = 0_u64;
     let mut copied_bytes = 0_u64;
-    let swept = select_hidden_relationships(
+    let visitors = if erase { usize::MAX } else { SWEEP_VISIT_LIMIT };
+    let swept = select_hidden_relationships_inner(
         source,
         base,
         catalog,
         document,
-        sweep_limit,
+        if sweep_hidden { sweep_limit } else { 0 },
+        visitors,
         &mut resume.relationships,
         memory,
         resources,
     )?;
-    let tombstones = select_finished_tombstones(
+    let tombstones = select_finished_tombstones_inner(
         source,
         base,
         catalog,
         document,
         swept.as_slice(),
         sweep_limit,
+        visitors,
         base_sequence,
         &mut resume.nodes,
         memory,
@@ -192,12 +198,13 @@ where
             swept.as_slice(),
             tombstones.as_slice(),
             sweep_limit,
+            sweep_hidden,
             resources,
         )?
     } else {
         StorageBuffer::new(memory, 0)?
     };
-    let selected_candidates = select_live_records_in_packs(
+    let (selected_candidates, records_remaining) = select_live_records_in_packs(
         source,
         base,
         catalog,
@@ -207,7 +214,12 @@ where
         erase,
         resources,
     )?;
-    let mut selected = StorageBuffer::new(memory, RELOCATION_LIMIT)?;
+    let capacity = if erase {
+        selected_candidates.as_slice().len()
+    } else {
+        RELOCATION_LIMIT
+    };
+    let mut selected = StorageBuffer::new(memory, capacity)?;
     for row in selected_candidates.as_slice() {
         if !swept
             .as_slice()
@@ -217,104 +229,107 @@ where
             selected.push(*row)?;
         }
     }
-    let mut values = StorageBuffer::new(memory, RELOCATION_LIMIT)?;
-    let mut fences: StorageBuffer<'_, FenceRelocation<'_>> =
-        StorageBuffer::new(memory, RELOCATION_LIMIT)?;
+    let mut values = StorageBuffer::new(memory, capacity)?;
+    let mut fences: StorageBuffer<'_, FenceRelocation<'_>> = StorageBuffer::new(memory, capacity)?;
     for selected in selected.as_slice() {
         resources.step(1)?;
         let scoped = source;
         let record_reference = selected.reference;
         let record_generation = selected.generation;
-        let record = verify_record(
-            PayloadSlice::new(scoped, base.store(), record_generation, record_reference),
-            selected.entity,
-            catalog,
-            document,
-            resources,
-        )?;
+        let record_source =
+            PayloadSlice::new(scoped, base.store(), record_generation, record_reference);
+        let record = verify_record(record_source, selected.entity, catalog, document, resources)?;
         let [old_canonical, old_provenance] = record.required_payloads();
+        let mut copy_payload = |old: PayloadRef| -> Result<PayloadRef, TreeError> {
+            if erase && !payload_in_targets(old, scoped, base, record_generation, drain, resources)?
+            {
+                return Ok(old);
+            }
+            copied_bytes = copied_bytes.checked_add(old.len()).ok_or(TreeError::Work)?;
+            let payload = PayloadSlice::new(scoped, base.store(), record_generation, old);
+            prepare_stream(
+                sink,
+                base.store(),
+                generation,
+                old.role(),
+                usize::try_from(payload.len()).map_err(|_| TreeError::Memory)?,
+                &mut |offset, output, r| {
+                    if payload.read_at(offset, output, r)? != output.len() {
+                        return Err(TreeError::Invalid("short consolidation payload read"));
+                    }
+                    Ok(())
+                },
+                resources,
+            )
+        };
+        let canonical = copy_payload(old_canonical)?;
+        let provenance = copy_payload(old_provenance)?;
         copied_bytes = copied_bytes
             .checked_add(record_reference.len())
-            .and_then(|n| n.checked_add(old_canonical.len()))
-            .and_then(|n| n.checked_add(old_provenance.len()))
             .ok_or(TreeError::Work)?;
-        let canonical_source =
-            PayloadSlice::new(scoped, base.store(), record_generation, old_canonical);
-        let canonical = prepare_stream(
-            sink,
-            base.store(),
-            generation,
-            old_canonical.role(),
-            usize::try_from(canonical_source.len()).map_err(|_| TreeError::Memory)?,
-            &mut |offset, output, r| {
-                let read = canonical_source.read_at(offset, output, r)?;
-                if read != output.len() {
-                    return Err(TreeError::Invalid("short consolidation canonical read"));
+        if (canonical != old_canonical || provenance != old_provenance)
+            && let Some(row) = relocated_fence(
+                scoped, base, &record, canonical, provenance, catalog, document, memory, resources,
+            )?
+        {
+            if erase {
+                // Directory operations below sort new fences and removals
+                // together before applying them.
+                fences.push(row)?;
+            } else {
+                let mut position = 0;
+                for (key, _) in fences.as_slice() {
+                    resources.step(1)?;
+                    let order = compare_relocation_keys(
+                        TreeKind::KeyFences,
+                        row.0.as_slice(),
+                        key.as_slice(),
+                        resources,
+                    )?;
+                    if order.is_eq() {
+                        return Err(TreeError::Invalid("duplicate relocation fence"));
+                    }
+                    if order.is_lt() {
+                        break;
+                    }
+                    position += 1;
                 }
-                Ok(())
-            },
-            resources,
-        )?;
-        let provenance_source =
-            PayloadSlice::new(scoped, base.store(), record_generation, old_provenance);
-        let provenance = prepare_stream(
-            sink,
-            base.store(),
-            generation,
-            old_provenance.role(),
-            usize::try_from(provenance_source.len()).map_err(|_| TreeError::Memory)?,
-            &mut |offset, output, r| {
-                let read = provenance_source.read_at(offset, output, r)?;
-                if read != output.len() {
-                    return Err(TreeError::Invalid("short consolidation provenance read"));
-                }
-                Ok(())
-            },
-            resources,
-        )?;
-        if let Some(row) = relocated_fence(
-            scoped, base, &record, canonical, provenance, catalog, document, memory, resources,
-        )? {
-            let mut position = 0;
-            for (key, _) in fences.as_slice() {
-                resources.step(1)?;
-                let order = compare_relocation_keys(
-                    TreeKind::KeyFences,
-                    row.0.as_slice(),
-                    key.as_slice(),
-                    resources,
-                )?;
-                if order.is_eq() {
-                    return Err(TreeError::Invalid("duplicate relocation fence"));
-                }
-                if order.is_lt() {
-                    break;
-                }
-                position += 1;
+                fences.push(row)?;
+                fences
+                    .as_mut_slice()
+                    .get_mut(position..)
+                    .ok_or(TreeError::Memory)?
+                    .rotate_right(1);
             }
-            fences.push(row)?;
-            fences
-                .as_mut_slice()
-                .get_mut(position..)
-                .ok_or(TreeError::Memory)?
-                .rotate_right(1);
         }
         let record_version = record.document_version();
-        let record = prepare_record_bound(
-            sink,
-            RecordInput {
-                store: base.store(),
+        let record = if erase {
+            super::records::relocate_record(
+                sink,
+                base.store(),
                 generation,
-                entity: selected.entity,
-                canonical,
-                provenance,
-            },
-            catalog,
-            document,
-            record_version,
-            memory,
-            resources,
-        )?;
+                record_source,
+                record_version.is_some(),
+                [canonical, provenance],
+                resources,
+            )?
+        } else {
+            prepare_record_bound(
+                sink,
+                RecordInput {
+                    store: base.store(),
+                    generation,
+                    entity: selected.entity,
+                    canonical,
+                    provenance,
+                },
+                catalog,
+                document,
+                record_version,
+                memory,
+                resources,
+            )?
+        };
         let mut encoded_record = [0_u8; 48];
         record.encode_into(&mut encoded_record)?;
         values.push(encoded_record)?;
@@ -369,7 +384,7 @@ where
             .checked_add(1)
             .ok_or(TreeError::Work)?;
     }
-    replaced_physical_refs += apply_replacements(
+    let (replaced, ranges_remaining) = apply_replacements(
         sink,
         &mut roots,
         pages,
@@ -391,6 +406,7 @@ where
         &mut tree,
         resources,
     )?;
+    replaced_physical_refs += replaced;
     Ok(ConsolidationOutcome {
         expected_base: base,
         expected_sequence: base_sequence,
@@ -402,6 +418,10 @@ where
         inventory_fold_root,
         adoptions: adopted,
         erased_fences: erased_fences.as_slice().len(),
+        swept_records: swept.as_slice().len() + tombstones.as_slice().len(),
+        relocation_remaining: records_remaining
+            || ranges_remaining
+            || pages.len() == PAGE_RELOCATION_LIMIT,
     })
 }
 
@@ -409,6 +429,7 @@ where
 // it also reserves a 16 MiB WAL envelope and census/selection scratch. Leftover
 // garbage beyond these caps drains on the next maintenance cycle.
 pub(crate) const RELOCATION_LIMIT: usize = 512;
+const ERASE_RELOCATION_LIMIT: usize = 4_096;
 pub(crate) const RELOCATION_BYTES: u64 = 1024 * 1024;
 const SMALL_PACK_BYTES: u32 = 64 * 1024;
 const MERGE_MIN_PACKS: usize = 8;
@@ -651,13 +672,18 @@ fn select_live_records_in_packs<'lease, 'm, C>(
     relocation_bytes: u64,
     erase: bool,
     resources: &mut TreeResources<'_>,
-) -> Result<StorageBuffer<'m, SelectedRecord>, TreeError>
+) -> Result<(StorageBuffer<'m, SelectedRecord>, bool), TreeError>
 where
     C: for<'s> RecordCatalog<NativePreparationSource<'s, 'm>>,
 {
-    let mut selected = StorageBuffer::new(source.memory(), RELOCATION_LIMIT)?;
+    let limit = if erase {
+        ERASE_RELOCATION_LIMIT
+    } else {
+        RELOCATION_LIMIT
+    };
+    let mut selected = StorageBuffer::new(source.memory(), limit)?;
     if relocation_bytes == 0 || (erase && drain.is_empty()) {
-        return Ok(selected);
+        return Ok((selected, false));
     }
     let mut bytes = 0_u64;
     #[cfg(any(test, feature = "test-seams"))]
@@ -698,35 +724,42 @@ where
                 let generation = entry.creation_generation();
                 let scoped = source;
                 let payload = PayloadSlice::new(scoped, base.store(), generation, reference);
-                let record = match entity {
-                    EntityId::Node(node) => {
-                        match verify_node_state(payload, node, catalog, document, resources)? {
-                            NodeRecordState::Live(record) => record,
-                            // Tombstones stay in their packs until ZE-166's sweep;
-                            // delete-heavy stores cannot fully shrink yet.
-                            NodeRecordState::Tombstone(_) => return Ok(true),
+                let size = if erase {
+                    let payloads = match erase_record(payload, resources)? {
+                        EraseRecord::Node(_, payloads)
+                        | EraseRecord::Relationship(_, _, _, payloads) => payloads,
+                        EraseRecord::Tombstone => return Ok(true),
+                    };
+                    let mut size = reference.len();
+                    for payload in payloads {
+                        if payload_in_targets(payload, source, base, generation, drain, resources)?
+                        {
+                            size = size.checked_add(payload.len()).ok_or(TreeError::Work)?;
                         }
                     }
-                    EntityId::Relationship(_) => {
-                        verify_record(payload, entity, catalog, document, resources)?
-                    }
-                };
-                if erase && !record_target {
-                    let [canonical, provenance] = record.required_payloads();
-                    if !payload_in_targets(canonical, source, base, generation, drain, resources)?
-                        && !payload_in_targets(
-                            provenance, source, base, generation, drain, resources,
-                        )?
-                    {
+                    if !record_target && size == reference.len() {
                         return Ok(true);
                     }
-                }
-                let size = record
-                    .required_payloads()
-                    .iter()
-                    .try_fold(reference.len(), |total, payload| {
-                        total.checked_add(payload.len()).ok_or(TreeError::Work)
-                    })?;
+                    size
+                } else {
+                    let payloads = match entity {
+                        EntityId::Node(node) => {
+                            match verify_node_state(payload, node, catalog, document, resources)? {
+                                NodeRecordState::Live(record) => record.required_payloads(),
+                                NodeRecordState::Tombstone(_) => return Ok(true),
+                            }
+                        }
+                        EntityId::Relationship(_) => {
+                            verify_record(payload, entity, catalog, document, resources)?
+                                .required_payloads()
+                        }
+                    };
+                    payloads
+                        .iter()
+                        .try_fold(reference.len(), |total, payload| {
+                            total.checked_add(payload.len()).ok_or(TreeError::Work)
+                        })?
+                };
                 let next = bytes.checked_add(size).ok_or(TreeError::Work)?;
                 // Admit an oversized first record alone so it cannot stall
                 // the oldest pack forever behind the soft byte limit.
@@ -741,12 +774,12 @@ where
                     generation,
                 })?;
                 bytes = next;
-                full = selected.as_slice().len() == RELOCATION_LIMIT || bytes >= relocation_bytes;
+                full = selected.as_slice().len() == limit || bytes >= relocation_bytes;
                 Ok(!full)
             },
         )?;
     }
-    Ok(selected)
+    Ok((selected, full))
 }
 
 fn payload_in_targets(
@@ -757,7 +790,17 @@ fn payload_in_targets(
     targets: &[ArtifactId],
     resources: &mut TreeResources<'_>,
 ) -> Result<bool, TreeError> {
-    let mut index = 0;
+    let root = payload.reference();
+    if targets.binary_search(&root.artifact).is_ok() {
+        return Ok(true);
+    }
+    if !matches!(
+        root.kind,
+        super::artifact::BlockKind::ExtentList | super::artifact::BlockKind::OverflowKey
+    ) {
+        return Ok(false);
+    }
+    let mut index = 1;
     while let Some(reference) =
         payload.physical_reference_at_scoped(source, roots.store(), generation, index, resources)?
     {
@@ -799,6 +842,9 @@ pub(crate) fn collect_drain_pages<'m>(
         TreeKind::ObjectInventory,
     ] {
         let mut cursor = DirectoryTraceState::new(roots.directory(kind)?, resources)?;
+        if erase {
+            cursor = cursor.pages_only();
+        }
         loop {
             match cursor.next(source, resources)? {
                 DirectoryTraceEvent::Reference(reference)
@@ -918,10 +964,11 @@ fn apply_replacements<'m, T: BlockSink, C: RecordCatalog<T>>(
     memory: &'m StorageMemory<'m>,
     tree: &mut TreeScratch<'_>,
     resources: &mut TreeResources<'_>,
-) -> Result<u64, TreeError> {
+) -> Result<(u64, bool), TreeError> {
     use super::tree::directory::lookup_entry;
     use super::tree::{Cell, decode_page};
     let mut replaced = 0;
+    let mut ranges_remaining = false;
     for kind in [
         TreeKind::Nodes,
         TreeKind::Relationships,
@@ -989,7 +1036,7 @@ fn apply_replacements<'m, T: BlockSink, C: RecordCatalog<T>>(
                 .ok_or(TreeError::Memory)?
                 .rotate_right(1);
         }
-        let ranges = if matches!(kind, TreeKind::OutRanges | TreeKind::InRanges) {
+        let (ranges, more) = if matches!(kind, TreeKind::OutRanges | TreeKind::InRanges) {
             relocate_ranges(
                 sink,
                 root,
@@ -1003,12 +1050,14 @@ fn apply_replacements<'m, T: BlockSink, C: RecordCatalog<T>>(
                 },
                 relocation_bytes,
                 copied_bytes,
+                erase,
                 memory,
                 resources,
             )?
         } else {
-            StorageBuffer::new(memory, 0)?
+            (StorageBuffer::new(memory, 0)?, false)
         };
+        ranges_remaining |= more;
         let mut range_rows = StorageBuffer::new(memory, ranges.as_slice().len())?;
         for (key, descriptor) in ranges.as_slice() {
             let mut value = [0; super::adjacency::RANGE_DESCRIPTOR_BYTES];
@@ -1041,9 +1090,14 @@ fn apply_replacements<'m, T: BlockSink, C: RecordCatalog<T>>(
                 removals.push(key)?;
             }
         }
+        let record_capacity = if erase {
+            selected.len()
+        } else {
+            RELOCATION_LIMIT
+        };
         let mut ops = StorageBuffer::new(
             memory,
-            RELOCATION_LIMIT
+            record_capacity
                 + PAGE_RELOCATION_LIMIT
                 + range_rows.as_slice().len()
                 + removals.as_slice().len()
@@ -1086,26 +1140,51 @@ fn apply_replacements<'m, T: BlockSink, C: RecordCatalog<T>>(
             })?;
         }
         // Real edits are sorted once; page hints below cannot override them.
-        for index in 1..ops.as_slice().len() {
-            let mut pos = index;
-            while pos > 0 {
-                fn key<'a>(op: &DirectoryOp<'a>) -> &'a [u8] {
-                    match op {
-                        DirectoryOp::Insert { key, .. } | DirectoryOp::Remove { key } => key,
+        fn op_key(op: DirectoryOp<'_>) -> &[u8] {
+            match op {
+                DirectoryOp::Insert { key, .. } | DirectoryOp::Remove { key } => key,
+            }
+        }
+        if erase {
+            for op in ops.as_slice() {
+                let key = op_key(*op);
+                super::tree::compare_inline_keys(kind, key, key)?;
+            }
+            let mut error = None;
+            ops.as_mut_slice().sort_unstable_by(|left, right| {
+                let left = op_key(*left);
+                let right = op_key(*right);
+                if error.is_none() {
+                    error = resources.step(left.len().max(right.len()) as u64).err();
+                }
+                match super::tree::compare_inline_keys(kind, left, right) {
+                    Ok(order) => order,
+                    Err(cause) => {
+                        error.get_or_insert(cause.into());
+                        left.cmp(right)
                     }
                 }
-                if !compare_relocation_keys(
-                    kind,
-                    key(ops.as_slice().get(pos - 1).ok_or(TreeError::Memory)?),
-                    key(ops.as_slice().get(pos).ok_or(TreeError::Memory)?),
-                    resources,
-                )?
-                .is_gt()
-                {
-                    break;
+            });
+            if let Some(error) = error {
+                return Err(error);
+            }
+        } else {
+            for index in 1..ops.as_slice().len() {
+                let mut pos = index;
+                while pos > 0 {
+                    if !compare_relocation_keys(
+                        kind,
+                        op_key(*ops.as_slice().get(pos - 1).ok_or(TreeError::Memory)?),
+                        op_key(*ops.as_slice().get(pos).ok_or(TreeError::Memory)?),
+                        resources,
+                    )?
+                    .is_gt()
+                    {
+                        break;
+                    }
+                    ops.as_mut_slice().swap(pos - 1, pos);
+                    pos -= 1;
                 }
-                ops.as_mut_slice().swap(pos - 1, pos);
-                pos -= 1;
             }
         }
         if !ops.as_slice().is_empty() {
@@ -1153,7 +1232,7 @@ fn apply_replacements<'m, T: BlockSink, C: RecordCatalog<T>>(
         };
         let mutation = DirectoryMutation::new(root, roots.generation(), validator);
         let mutation = if erase {
-            mutation.erasing_fence_keys()
+            mutation.for_erasure()
         } else {
             mutation
         };
@@ -1165,7 +1244,7 @@ fn apply_replacements<'m, T: BlockSink, C: RecordCatalog<T>>(
             resources,
         )?)?;
     }
-    Ok(replaced)
+    Ok((replaced, ranges_remaining))
 }
 
 fn copy_relocation_key<'m>(
@@ -1218,6 +1297,7 @@ fn select_dead_fences<'m, 'lease, C>(
     swept: &[super::adjacency::RelationshipRow],
     tombstones: &[NodeId],
     limit: usize,
+    sweep_hidden: bool,
     resources: &mut TreeResources<'_>,
 ) -> Result<StorageBuffer<'m, StorageBuffer<'m, u8>>, TreeError>
 where
@@ -1233,10 +1313,10 @@ where
         let Some(entry) = cursor.next_entry(resources)? else {
             break;
         };
-        let fence = verify_fence_entry(source, root, entry, catalog, document, resources)?;
-        let erasable = match fence.incarnation() {
+        let (entity, deleted) = super::records::erase_fence(entry.value())?;
+        let erasable = match entity {
             EntityId::Node(node) => {
-                fence.is_deleted()
+                deleted
                     && (tombstones.contains(&node)
                         || lookup_entry(
                             source,
@@ -1247,18 +1327,20 @@ where
                         .is_none())
             }
             EntityId::Relationship(rel) => {
-                fence.is_deleted()
-                    || swept.iter().any(|row| row.rel == rel)
-                    || lookup_entry(
-                        source,
-                        roots.directory(TreeKind::Relationships)?,
-                        &rel.get().to_le_bytes(),
-                        resources,
-                    )?
-                    .is_none()
+                deleted
+                    || (sweep_hidden
+                        && (swept.iter().any(|row| row.rel == rel)
+                            || lookup_entry(
+                                source,
+                                roots.directory(TreeKind::Relationships)?,
+                                &rel.get().to_le_bytes(),
+                                resources,
+                            )?
+                            .is_none()))
             }
         };
         if erasable {
+            verify_fence_entry(source, root, entry, catalog, document, resources)?;
             keys.push(copy_relocation_key(
                 source,
                 root,
@@ -1367,12 +1449,38 @@ fn compare_relocation_keys(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn select_hidden_relationships<'m, S: super::tree::directory::BlockSource>(
     source: &S,
     roots: GraphRoots,
     catalog: &impl RecordCatalog<S>,
     document: Option<&EmbeddingTower>,
     limit: usize,
+    resume: &mut Option<u128>,
+    memory: &'m StorageMemory<'m>,
+    r: &mut TreeResources<'_>,
+) -> Result<StorageBuffer<'m, super::adjacency::RelationshipRow>, TreeError> {
+    select_hidden_relationships_inner(
+        source,
+        roots,
+        catalog,
+        document,
+        limit,
+        SWEEP_VISIT_LIMIT,
+        resume,
+        memory,
+        r,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_hidden_relationships_inner<'m, S: super::tree::directory::BlockSource>(
+    source: &S,
+    roots: GraphRoots,
+    catalog: &impl RecordCatalog<S>,
+    document: Option<&EmbeddingTower>,
+    limit: usize,
+    visits_limit: usize,
     resume: &mut Option<u128>,
     memory: &'m StorageMemory<'m>,
     r: &mut TreeResources<'_>,
@@ -1392,7 +1500,7 @@ pub(crate) fn select_hidden_relationships<'m, S: super::tree::directory::BlockSo
     let mut cursor =
         DirectoryCursor::seek(source, root, lower.as_ref().map(|key| key.as_slice()), r)?;
     let mut visits = 0;
-    while visits < SWEEP_VISIT_LIMIT && selected.as_slice().len() < limit {
+    while visits < visits_limit && selected.as_slice().len() < limit {
         let Some(entry) = cursor.next_entry(r)? else {
             *resume = None;
             break;
@@ -1447,6 +1555,7 @@ pub(crate) fn select_hidden_relationships<'m, S: super::tree::directory::BlockSo
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn select_finished_tombstones<'m, S: super::tree::directory::BlockSource>(
     source: &S,
     roots: GraphRoots,
@@ -1454,6 +1563,35 @@ pub(crate) fn select_finished_tombstones<'m, S: super::tree::directory::BlockSou
     document: Option<&EmbeddingTower>,
     swept: &[super::adjacency::RelationshipRow],
     limit: usize,
+    sequence: u64,
+    resume: &mut Option<u128>,
+    memory: &'m StorageMemory<'m>,
+    r: &mut TreeResources<'_>,
+) -> Result<StorageBuffer<'m, NodeId>, TreeError> {
+    select_finished_tombstones_inner(
+        source,
+        roots,
+        catalog,
+        document,
+        swept,
+        limit,
+        SWEEP_VISIT_LIMIT,
+        sequence,
+        resume,
+        memory,
+        r,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_finished_tombstones_inner<'m, S: super::tree::directory::BlockSource>(
+    source: &S,
+    roots: GraphRoots,
+    catalog: &impl RecordCatalog<S>,
+    document: Option<&EmbeddingTower>,
+    swept: &[super::adjacency::RelationshipRow],
+    limit: usize,
+    visits_limit: usize,
     sequence: u64,
     resume: &mut Option<u128>,
     memory: &'m StorageMemory<'m>,
@@ -1475,7 +1613,7 @@ pub(crate) fn select_finished_tombstones<'m, S: super::tree::directory::BlockSou
         DirectoryCursor::seek(source, root, lower.as_ref().map(|key| key.as_slice()), r)?;
     let mut visits = 0;
     let mut scratch = super::adjacency::RangeScratch::for_prepare(memory, r)?;
-    while visits < SWEEP_VISIT_LIMIT && selected.as_slice().len() < limit {
+    while visits < visits_limit && selected.as_slice().len() < limit {
         let Some(entry) = cursor.next_entry(r)? else {
             *resume = None;
             break;
@@ -1491,19 +1629,19 @@ pub(crate) fn select_finished_tombstones<'m, S: super::tree::directory::BlockSou
         count_sweep_work(3);
         visits += 1;
         *resume = Some(id.get());
+        let payload = PayloadSlice::new(
+            source,
+            roots.store(),
+            entry.creation_generation(),
+            PayloadRef::decode(entry.value())?,
+        );
+        if visits_limit != SWEEP_VISIT_LIMIT
+            && !matches!(erase_record(payload, r)?, EraseRecord::Tombstone)
+        {
+            continue;
+        }
         if !matches!(
-            verify_node_state(
-                PayloadSlice::new(
-                    source,
-                    roots.store(),
-                    entry.creation_generation(),
-                    PayloadRef::decode(entry.value())?
-                ),
-                id,
-                catalog,
-                document,
-                r
-            )?,
+            verify_node_state(payload, id, catalog, document, r)?,
             NodeRecordState::Tombstone(_)
         ) {
             continue;

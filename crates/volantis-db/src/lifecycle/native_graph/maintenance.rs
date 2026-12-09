@@ -778,6 +778,7 @@ fn prepare_durable_proof<'m>(
         control,
         binding,
         64 * 1024 * 1024,
+        erasure.is_some(),
         budget,
     )?;
     let mut protected = ProtectedStreamBuilder::new(storage, binding)?;
@@ -918,7 +919,8 @@ fn prepare_durable_proof<'m>(
             &mut range_scratch,
             &mut mark,
             &mut writer,
-            Arc::ptr_eq(bundle, admitted).then_some(census.as_mut_slice()),
+            erasure.is_none().then_some(census.as_mut_slice()),
+            erasure.is_some(),
             resources,
         ) {
             return Err(spill_error(&writer, error));
@@ -973,21 +975,23 @@ fn prepare_durable_proof<'m>(
         census.as_mut_slice(),
         relocation_bytes,
         match erasure {
-            Some(Erasure::Drain(targets)) => Some(targets),
-            Some(Erasure::Sweep) => Some(&[]),
+            Some(_) => Some(&[]),
             None => None,
         },
         storage,
     )?;
-    let pending_page_relocations =
+    let pending_page_relocations = if erasure.is_some() {
+        StorageBuffer::new(storage, 0)?
+    } else {
         crate::property_graph::storage::consolidation::collect_drain_pages(
             current_source,
             admitted.roots(),
             drain.as_slice(),
-            erasure.is_some(),
+            false,
             storage,
             resources,
-        )?;
+        )?
+    };
     let mut candidates =
         select_rooted_candidates(&admission.lease, storage, mark, &writer, resources)?;
     // Both classes of unreachable file are selected before the intent is
@@ -1120,6 +1124,7 @@ pub(super) fn run_spill_probe(
         &control,
         binding,
         64 * 1024 * 1024,
+        false,
         None,
     )?;
     let mut mark = SpillMark::new(&storage, writer.binding(), chunk)?;
@@ -1637,6 +1642,7 @@ fn resume_pending_reclaim(
         removed_bytes,
         already_missing,
         erasure_sweep: None,
+        relocation_remaining: false,
     };
     #[cfg(any(test, feature = "test-seams"))]
     QUALIFICATION_RESUME_REPORT.with(|receipt| receipt.set(Some(report)));
@@ -1869,6 +1875,7 @@ fn retire_completed_reclaim(
         removed_bytes: 0,
         already_missing: 0,
         erasure_sweep: None,
+        relocation_remaining: false,
     })
 }
 
@@ -1884,6 +1891,7 @@ pub(crate) struct NativeMaintenanceReport {
     pub(crate) removed_bytes: u64,
     pub(crate) already_missing: u64,
     pub(super) erasure_sweep: Option<usize>,
+    pub(super) relocation_remaining: bool,
 }
 
 // Open-time recovery consumes the maintenance return internally. Keep its
@@ -1988,8 +1996,12 @@ pub(super) fn commit_with_limits(
 
 #[derive(Clone, Copy)]
 pub(super) enum Erasure<'a> {
-    Sweep,
-    Drain(&'a [crate::property_graph::storage::artifact::ArtifactId]),
+    Sweep {
+        hidden_relationships: bool,
+        targets: &'a [crate::property_graph::storage::artifact::ArtifactId],
+    },
+    Relocate(&'a [crate::property_graph::storage::artifact::ArtifactId]),
+    Reclaim,
 }
 
 pub(super) fn commit_step(
@@ -2000,11 +2012,14 @@ pub(super) fn commit_step(
     budget: Option<&NativeMaintenanceBudget>,
     erasure: Option<Erasure<'_>>,
 ) -> Result<NativeMaintenanceReport, NativeGraphError> {
-    if matches!(erasure, Some(Erasure::Sweep)) {
-        limits.relocation_bytes = 0;
-    }
-    if matches!(erasure, Some(Erasure::Drain(_))) {
-        limits.sweep_limit = 0;
+    match erasure {
+        Some(Erasure::Sweep { targets: [], .. }) => limits.relocation_bytes = 0,
+        Some(Erasure::Relocate(_)) => limits.sweep_limit = 0,
+        Some(Erasure::Reclaim) => {
+            limits.sweep_limit = 0;
+            limits.relocation_bytes = 0;
+        }
+        _ => {}
     }
     if !limits.reclaim
         && (limits.relocation_bytes != 0 || limits.sweep_limit != 0 || limits.work.is_none())
@@ -2020,12 +2035,22 @@ pub(super) fn commit_step(
             )),
         };
     }
+    let sweeping = matches!(erasure, Some(Erasure::Sweep { .. }));
+    let relocating = matches!(erasure, Some(Erasure::Relocate(_)));
+    if sweeping || relocating {
+        limits.reclaim = false;
+    }
     store.native_graph.require_writable()?;
     control
         .checkpoint()
         .map_err(|_| NativeGraphError::Stage(StageError::Cancelled))?;
     let admitted = Arc::clone(admission.lease.bundle());
-    if admitted.sequence() == 0 || (!limits.reclaim && admitted.prepared_inventories().is_empty()) {
+    if admitted.sequence() == 0
+        || (!sweeping
+            && !relocating
+            && !limits.reclaim
+            && admitted.prepared_inventories().is_empty())
+    {
         if !limits.reclaim {
             let _writer = store
                 .native_graph
@@ -2049,6 +2074,7 @@ pub(super) fn commit_step(
             removed_bytes: 0,
             already_missing: 0,
             erasure_sweep: None,
+            relocation_remaining: false,
         });
     }
     let shared = GraphResources::from_store(store)?;
@@ -2223,15 +2249,38 @@ pub(super) fn commit_step(
             // The subsequent WAL envelope reserves 16 MiB from the same
             // 32 MiB storage allowance, so bound maintenance's output packs.
             artifact_bytes: 2 * 1024 * 1024,
-            streams: crate::property_graph::storage::prepared::PackStreams::ByLifetime,
+            streams: if erasure.is_some() {
+                crate::property_graph::storage::prepared::PackStreams::Single
+            } else {
+                crate::property_graph::storage::prepared::PackStreams::ByLifetime
+            },
             ..PackLimits::default()
         },
         &storage,
         &mut resources,
     )?;
-    let drain = proof
-        .as_ref()
-        .map_or(&[][..], |proof| proof.drain.as_slice());
+    let relocation_pages;
+    let (drain, pages) = if let Some(Erasure::Relocate(targets) | Erasure::Sweep { targets, .. }) =
+        erasure
+        && !targets.is_empty()
+    {
+        relocation_pages = crate::property_graph::storage::consolidation::collect_drain_pages(
+            &source,
+            admitted.roots(),
+            targets,
+            true,
+            &storage,
+            &mut resources,
+        )?;
+        (targets, relocation_pages.as_slice())
+    } else {
+        proof.as_ref().map_or((&[][..], &[][..]), |proof| {
+            (
+                proof.drain.as_slice(),
+                proof.pending_page_relocations.as_slice(),
+            )
+        })
+    };
     let drained_packs =
         u32::try_from(drain.len()).map_err(|_| NativeGraphError::IdentityExhausted)?;
     let mut sweep_progress = store.native_graph.sweep_resume.lock().map_err(|_| {
@@ -2253,10 +2302,15 @@ pub(super) fn commit_step(
         limits.sweep_limit,
         &mut next_sweep,
         erasure.is_some(),
+        !matches!(
+            erasure,
+            Some(Erasure::Sweep {
+                hidden_relationships: false,
+                ..
+            })
+        ),
         folded_inventory,
-        proof
-            .as_ref()
-            .map_or(&[][..], |proof| proof.pending_page_relocations.as_slice()),
+        pages,
         reclaim_pending.as_slice(),
         proof
             .as_ref()
@@ -2269,6 +2323,26 @@ pub(super) fn commit_step(
         "maintenance-directories-end",
         resources.work(),
     );
+
+    if (sweeping || relocating)
+        && consolidated.erased_fences == 0
+        && consolidated.swept_records == 0
+        && consolidated.relocated_bytes() == 0
+    {
+        *sweep_progress = next_sweep;
+        return Ok(NativeMaintenanceReport {
+            relocated_bytes: 0,
+            drained_packs: 0,
+            replaced_physical_refs: 0,
+            new_pack_bytes: 0,
+            generation: admitted.base().generation,
+            reclaimed_bytes: 0,
+            removed_bytes: 0,
+            already_missing: 0,
+            erasure_sweep: sweeping.then_some(0),
+            relocation_remaining: consolidated.relocation_remaining,
+        });
+    }
 
     objects.finish(&mut resources)?;
     #[cfg(all(test, feature = "graph-cypher"))]
@@ -2323,7 +2397,22 @@ pub(super) fn commit_step(
         .map_err(|source| io(admitted.directory(), source))?
         .get(),
     )?;
-    let mut envelope_bytes = zeroed(&storage, control, MAX_ENVELOPE_BYTES)?;
+    // An erase envelope contains only roots, inventory descriptors and an
+    // optional reclaim proof. Keep the 16 MiB maximum for ordinary commits,
+    // and leave more of erase's workspace available for the replacement packs.
+    let envelope_bytes = if erasure.is_some() {
+        let manifests = admitted.prepared_inventories().len().saturating_add(1);
+        let changes = objects
+            .len()
+            .saturating_add(2 * crate::property_graph::storage::reclaim::MAX_CANDIDATES + 2);
+        4_096_usize
+            .saturating_add(manifests.saturating_mul(128))
+            .saturating_add(changes.saturating_mul(192))
+            .min(MAX_ENVELOPE_BYTES)
+    } else {
+        MAX_ENVELOPE_BYTES
+    };
+    let mut envelope_bytes = zeroed(&storage, control, envelope_bytes)?;
     let mut cancelled = || control.checkpoint().is_err();
     let mut wal_resources = WalResources::new(
         (MAX_ENVELOPE_BYTES as u64) * 4,
@@ -2435,8 +2524,9 @@ pub(super) fn commit_step(
         reclaimed_bytes: 0,
         removed_bytes: 0,
         already_missing: 0,
-        erasure_sweep: matches!(erasure, Some(Erasure::Sweep))
-            .then_some(consolidated.erased_fences),
+        erasure_sweep: matches!(erasure, Some(Erasure::Sweep { .. }))
+            .then_some(consolidated.erased_fences + consolidated.swept_records),
+        relocation_remaining: consolidated.relocation_remaining,
     })
 }
 

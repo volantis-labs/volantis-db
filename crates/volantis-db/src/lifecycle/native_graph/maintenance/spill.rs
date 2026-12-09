@@ -46,6 +46,8 @@ pub(super) struct NativeSpillWriter<'a, 'm> {
     created_objects: u64,
     disk_bytes: u64,
     disk_limit: u64,
+    defer_directory_sync: bool,
+    erase_sync_paths: Vec<std::path::PathBuf>,
     maximum_encoded_backing: usize,
     read_windows: Cell<u64>,
     maximum_mapped_window: Cell<u64>,
@@ -304,6 +306,7 @@ impl PreparedDurableSpill {
 }
 
 impl<'a, 'm> NativeSpillWriter<'a, 'm> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         store: &'a Store,
         lease: &'a NativeReadLease,
@@ -311,6 +314,7 @@ impl<'a, 'm> NativeSpillWriter<'a, 'm> {
         control: &'a QueryControl,
         binding: SpillBinding,
         disk_limit: u64,
+        defer_directory_sync: bool,
         budget: Option<&'a super::NativeMaintenanceBudget>,
     ) -> Result<Self, NativeGraphError> {
         if binding.store != lease.bundle().base().store
@@ -339,6 +343,8 @@ impl<'a, 'm> NativeSpillWriter<'a, 'm> {
             created_objects: 0,
             disk_bytes: 0,
             disk_limit,
+            defer_directory_sync,
+            erase_sync_paths: Vec::new(),
             maximum_encoded_backing: 0,
             read_windows: Cell::new(0),
             maximum_mapped_window: Cell::new(0),
@@ -392,7 +398,7 @@ impl<'a, 'm> NativeSpillWriter<'a, 'm> {
         reason = "independent resource owners and lifetimes are explicit at this private seam"
     )]
     pub(super) fn finish(
-        self,
+        mut self,
         capture: NativeProtectedRoots,
         protected: DurableProtectedStream,
         mark: DurableRun,
@@ -426,6 +432,15 @@ impl<'a, 'm> NativeSpillWriter<'a, 'm> {
             return Err(NativeGraphError::Invalid(
                 "native spill reclaim intent association",
             ));
+        }
+        if self.defer_directory_sync {
+            self.flush_erase_proof_files()?;
+            let directory = self.lease.bundle().directory();
+            self.lease
+                .bundle()
+                .vfs()
+                .sync(directory, crate::vfs::SyncKind::Full)
+                .map_err(|error| super::io(directory, error))?;
         }
         Ok(PreparedDurableSpill {
             created_objects: self.created_objects,
@@ -491,13 +506,26 @@ impl<'a, 'm> NativeSpillWriter<'a, 'm> {
         } else {
             None
         };
-        write_new(
-            self.lease.bundle().vfs(),
-            self.lease.bundle().directory(),
-            &path,
-            bytes.as_slice(),
-            self.store.graph_storage_durability(),
-        )?;
+        if self.defer_directory_sync {
+            // Before the exclusive erase publishes this proof in WAL, its
+            // files are private. Build and read their bytes before flushing
+            // a bounded group of file handles to stable storage.
+            let vfs = self.lease.bundle().vfs();
+            vfs.create_new(&path, bytes.as_slice())
+                .map_err(|error| super::io(&path, error))?;
+            self.erase_sync_paths.push(path.clone());
+            if self.erase_sync_paths.len() == 8 {
+                self.flush_erase_proof_files()?;
+            }
+        } else {
+            write_new(
+                self.lease.bundle().vfs(),
+                self.lease.bundle().directory(),
+                &path,
+                bytes.as_slice(),
+                self.store.graph_storage_durability(),
+            )?;
+        }
         self.disk_bytes = next_disk_bytes;
         self.created_objects = self
             .created_objects
@@ -509,6 +537,29 @@ impl<'a, 'm> NativeSpillWriter<'a, 'm> {
         drop(bytes);
         drop(path);
         drop(path_charge);
+        Ok(())
+    }
+
+    fn flush_erase_proof_files(&mut self) -> Result<(), NativeGraphError> {
+        let vfs = self.lease.bundle().vfs();
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = self
+                .erase_sync_paths
+                .iter()
+                .map(|path| {
+                    scope.spawn(move || {
+                        vfs.sync(path, crate::vfs::SyncKind::Full)
+                            .map_err(|error| super::io(path, error))
+                    })
+                })
+                .collect();
+            for job in jobs {
+                job.join()
+                    .map_err(|_| NativeGraphError::Invalid("erase proof sync worker"))??;
+            }
+            Ok::<_, NativeGraphError>(())
+        })?;
+        self.erase_sync_paths.clear();
         Ok(())
     }
 

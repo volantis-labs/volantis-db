@@ -14,13 +14,16 @@ pub use directory::NativeDirectoryValues;
 mod provenance;
 pub use provenance::{StoredKey, StoredProvenance, verify_provenance};
 mod native;
+pub(crate) use native::{EraseRecord, erase_record, relocate_record};
 pub use native::{RecordCatalog, RecordShape, RecordView, verify_record};
 mod prepare;
 pub use prepare::{RecordInput, prepare_record};
 pub(crate) use prepare::{prepare_record_bound, sort_by_symbol};
 mod fence;
 pub use fence::{FenceInput, FenceView, prepare_fence, verify_fence_entry};
-pub(crate) use fence::{endpoint_present, fence_window_reference, swept_delete};
+pub(crate) use fence::{
+    endpoint_present, erase_fence, erase_fence_payloads, fence_window_reference, swept_delete,
+};
 mod tombstone;
 pub use tombstone::{
     NodeRecordState, NodeTombstone, prepare_node_tombstone, verify_node_state,

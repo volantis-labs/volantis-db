@@ -459,3 +459,111 @@ fn revision<S: BlockSource>(
     GraphRevision::new(u64::from_le_bytes(c.read_array(r)?))
         .map_err(|_| TreeError::Invalid("zero native revision"))
 }
+
+/// The immutable record fields needed to discover erase targets. The actual
+/// sweep and replacement still run the whole-record verifier before publishing.
+pub(crate) enum EraseRecord {
+    Tombstone,
+    Node(NodeId, [PayloadRef; 2]),
+    Relationship(RelId, NodeId, NodeId, [PayloadRef; 2]),
+}
+
+pub(crate) fn erase_record<S: BlockSource>(
+    source: PayloadSlice<'_, S>,
+    r: &mut TreeResources<'_>,
+) -> Result<EraseRecord, TreeError> {
+    let mut cursor = PayloadCursor::new_with_resources(source, r)?;
+    let id = u128::from_le_bytes(cursor.read_array(r)?);
+    let (endpoints, labels, bound) = match source.role() {
+        BlockKind::NodeRecord => {
+            let _ = revision(&mut cursor, r)?;
+            let flags = u32::from_le_bytes(cursor.read_array(r)?);
+            if matches!(flags, 1 | 3) {
+                return Ok(EraseRecord::Tombstone);
+            }
+            if !matches!(flags, 0 | 2) {
+                return Err(TreeError::Invalid("unknown live node record flags"));
+            }
+            let labels = u32::from_le_bytes(cursor.read_array(r)?);
+            (None, labels, flags == 2)
+        }
+        BlockKind::RelRecord => {
+            let from = super::node(&mut cursor, r)?;
+            let to = super::node(&mut cursor, r)?;
+            cursor.take(24, r)?;
+            (Some((from, to)), 0, false)
+        }
+        _ => return Err(TreeError::Invalid("native record role")),
+    };
+    let property_bytes = u64::from_le_bytes(cursor.read_array(r)?);
+    cursor.take(u64::from(labels) * 8, r)?;
+    cursor.take(property_bytes, r)?;
+    let payloads = [
+        PayloadRef::decode(&cursor.read_array::<48>(r)?)?,
+        PayloadRef::decode(&cursor.read_array::<48>(r)?)?,
+    ];
+    if bound {
+        cursor.take(24, r)?;
+    }
+    cursor.finish(r)?;
+    match endpoints {
+        Some((from, to)) => Ok(EraseRecord::Relationship(
+            RelId::new(id).map_err(|_| TreeError::Invalid("zero native relationship"))?,
+            from,
+            to,
+            payloads,
+        )),
+        None => Ok(EraseRecord::Node(
+            NodeId::from(crate::ingest::DocId::new(id)),
+            payloads,
+        )),
+    }
+}
+
+/// Re-encode only the payload locators in an already verified live record.
+/// The directory insertion validates the result against the copied payloads.
+pub(crate) fn relocate_record<S: BlockSource>(
+    sink: &mut impl super::super::tree::directory::BlockSink,
+    store: crate::property_graph::StoreInstanceId,
+    generation: crate::property_graph::GraphGeneration,
+    record: PayloadSlice<'_, S>,
+    document_bound: bool,
+    payloads: [PayloadRef; 2],
+    resources: &mut TreeResources<'_>,
+) -> Result<PayloadRef, TreeError> {
+    use crate::property_graph::storage::payload::prepare_stream;
+
+    let length = usize::try_from(record.len()).map_err(|_| TreeError::Memory)?;
+    let mut references = [0_u8; 96];
+    payloads[0].encode_into(&mut references[..48])?;
+    payloads[1].encode_into(&mut references[48..])?;
+    let start = length
+        .checked_sub(references.len() + if document_bound { 24 } else { 0 })
+        .ok_or(TreeError::Invalid("relocation record extent"))?;
+    prepare_stream(
+        sink,
+        store,
+        generation,
+        record.role(),
+        length,
+        &mut |offset, output, r| {
+            if record.read_at(offset, output, r)? != output.len() {
+                return Err(TreeError::Invalid("short relocation record read"));
+            }
+            let offset = usize::try_from(offset).map_err(|_| TreeError::Memory)?;
+            let from = start.max(offset);
+            let to = (start + references.len()).min(offset + output.len());
+            if from < to {
+                let output = output
+                    .get_mut(from - offset..to - offset)
+                    .ok_or(TreeError::Memory)?;
+                let references = references
+                    .get(from - start..to - start)
+                    .ok_or(TreeError::Memory)?;
+                output.copy_from_slice(references);
+            }
+            Ok(())
+        },
+        resources,
+    )
+}

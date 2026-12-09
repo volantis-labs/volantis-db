@@ -18,7 +18,7 @@ use crate::wal::{
     CleanWalReader, LogSeq, VisibleRecord, WalReadError, WalReader, WalWriter, encode_wal_image,
 };
 
-use super::lookup::{self, LookupSet};
+use super::lookup;
 use super::wal_payload::MutationPayload;
 use super::{DocId, DocumentVersion, IngestDocument, IngestError, Revision, wal_payload};
 
@@ -1195,21 +1195,24 @@ impl ActiveSegment {
     pub(crate) fn purge(
         &self,
         doc_ids: &[DocId],
+        obsolete_only: bool,
         accounting: &Arc<Accounting>,
         analyzer: &Analyzer,
     ) -> Result<(Self, usize), StoreError> {
         let doc_ids = lookup::set(doc_ids);
         let old_tombstones = lookup::set(&self.tombstones);
         let old_absent = lookup::set(&self.absent);
-        let removed = self
-            .doc_ids
-            .iter()
-            .filter(|doc_id| lookup::contains(&doc_ids, doc_id))
-            .count();
+        let remove = |row: usize| {
+            self.doc_ids
+                .get(row)
+                .is_some_and(|id| lookup::contains(&doc_ids, id))
+                && (!obsolete_only || lookup::contains(&old_tombstones, &(row as u32)))
+        };
+        let removed = (0..self.row_count()).filter(|&row| remove(row)).count();
         if removed == 0 {
             return Ok((self.copy(accounting)?, 0));
         }
-        let capacities = self.retained_capacities(&doc_ids, removed)?;
+        let capacities = self.retained_capacities(&remove, removed)?;
         let rows = capacities.rows;
         let dims = capacities.dims;
         let row_stride = capacities.row_stride;
@@ -1246,7 +1249,7 @@ impl ActiveSegment {
                 .get(row)
                 .copied()
                 .ok_or(StoreError::ActiveRowOverflow)?;
-            if lookup::contains(&doc_ids, &doc_id) {
+            if remove(row) {
                 continue;
             }
             doc_id_rows.push(doc_id)?;
@@ -1536,7 +1539,7 @@ impl ActiveSegment {
 
     fn retained_capacities(
         &self,
-        doc_ids: &LookupSet<DocId>,
+        remove: &impl Fn(usize) -> bool,
         removed: usize,
     ) -> Result<RetainedCapacities, StoreError> {
         let rows = self.row_count().saturating_sub(removed);
@@ -1549,11 +1552,7 @@ impl ActiveSegment {
             .checked_mul(row_stride)
             .ok_or(StoreError::ActiveRowOverflow)?;
         let metadata_capacity = (0..self.row_count()).try_fold(0_usize, |total, row| {
-            let keep = self
-                .doc_ids
-                .get(row)
-                .is_some_and(|doc_id| !lookup::contains(doc_ids, doc_id));
-            if !keep {
+            if remove(row) {
                 return Ok(total);
             }
             let length = self
@@ -1565,12 +1564,12 @@ impl ActiveSegment {
                 .ok_or(StoreError::ActiveRowOverflow)
         })?;
         let text_capacity = if self.tracks_text() {
-            self.retained_row_bytes_capacity(doc_ids, &self.text_end_offsets, &self.text_bytes)?
+            self.retained_row_bytes_capacity(remove, &self.text_end_offsets, &self.text_bytes)?
         } else {
             0
         };
         let column_capacity = if self.tracks_columns() {
-            self.retained_row_bytes_capacity(doc_ids, &self.column_end_offsets, &self.column_bytes)?
+            self.retained_row_bytes_capacity(remove, &self.column_end_offsets, &self.column_bytes)?
         } else {
             0
         };
@@ -1580,8 +1579,7 @@ impl ActiveSegment {
             .filter(|old_row| {
                 usize::try_from(**old_row)
                     .ok()
-                    .and_then(|row| self.doc_ids.get(row))
-                    .is_some_and(|doc_id| !lookup::contains(doc_ids, doc_id))
+                    .is_some_and(|row| !remove(row))
             })
             .count();
         Ok(RetainedCapacities {
@@ -2132,16 +2130,12 @@ impl ActiveSegment {
 
     fn retained_row_bytes_capacity(
         &self,
-        removed_ids: &LookupSet<DocId>,
+        remove: &impl Fn(usize) -> bool,
         offsets: &[u64],
         bytes: &[u8],
     ) -> Result<usize, StoreError> {
         (0..self.row_count()).try_fold(0_usize, |total, row| {
-            let keep = self
-                .doc_ids
-                .get(row)
-                .is_some_and(|doc_id| !lookup::contains(removed_ids, doc_id));
-            if !keep {
+            if remove(row) {
                 return Ok(total);
             }
             let length = row_bytes(offsets, bytes, row)
@@ -3028,7 +3022,9 @@ mod tests {
                 .collect();
             ids.extend([DocId::new(0), DocId::new(u128::MAX)]);
             lookup::take_work();
-            let (purged, removed) = segment.purge(&ids, &accounting, &analyzer).expect("purge");
+            let (purged, removed) = segment
+                .purge(&ids, false, &accounting, &analyzer)
+                .expect("purge");
             let work = lookup::take_work();
             let survivors: Vec<_> = (0..n).filter(|id| id % 3 != 0).collect();
             assert_eq!(removed, n - survivors.len());

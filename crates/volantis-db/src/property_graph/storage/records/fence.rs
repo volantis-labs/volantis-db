@@ -431,3 +431,31 @@ pub(crate) fn swept_delete<S: BlockSource>(
     }
     fence.hidden_relationship(source, roots, catalog, document, r)
 }
+
+/// Identify the fence owner without reading canonical or provenance payloads.
+pub(crate) fn erase_fence(bytes: &[u8]) -> Result<(EntityId, bool), TreeError> {
+    let id = u128::from_le_bytes(read(bytes, 8)?);
+    let entity = match read::<1>(bytes, 2)? {
+        [1] => EntityId::Node(NodeId::from(crate::ingest::DocId::new(id))),
+        [2] => EntityId::Relationship(
+            RelId::new(id).map_err(|_| TreeError::Invalid("zero fence relationship"))?,
+        ),
+        _ => return Err(TreeError::Invalid("fence kind")),
+    };
+    match read::<1>(bytes, 3)? {
+        [1] => Ok((entity, false)),
+        [2] => Ok((entity, true)),
+        _ => Err(TreeError::Invalid("fence state")),
+    }
+}
+
+pub(crate) fn erase_fence_payloads(bytes: &[u8]) -> Result<[Option<PayloadRef>; 2], TreeError> {
+    let (_, deleted) = erase_fence(bytes)?;
+    let provenance = PayloadRef::decode(&read::<48>(bytes, 40)?)?;
+    let canonical = if deleted {
+        None
+    } else {
+        Some(PayloadRef::decode(&read::<48>(bytes, 96)?)?)
+    };
+    Ok([Some(provenance), canonical])
+}

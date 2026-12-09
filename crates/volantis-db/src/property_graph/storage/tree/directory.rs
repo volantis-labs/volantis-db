@@ -991,6 +991,7 @@ pub(crate) struct DirectoryTraceState<'m> {
     failed: bool,
     done: bool,
     reservation: TreeTraceReservation<'m>,
+    pages_only: bool,
 }
 
 impl<'m> DirectoryTraceState<'m> {
@@ -1027,7 +1028,14 @@ impl<'m> DirectoryTraceState<'m> {
             failed: false,
             done: depth == 0,
             reservation,
+            pages_only: false,
         })
+    }
+
+    /// Relocation hints need page references, without visiting leaf values.
+    pub(crate) fn pages_only(mut self) -> Self {
+        self.pages_only = true;
+        self
     }
 
     pub(crate) fn next(
@@ -1111,7 +1119,7 @@ impl<'m> DirectoryTraceState<'m> {
                 *self.frames.get_mut(index).ok_or(TreeError::Memory)? = Some(frame);
                 return Ok(DirectoryTraceEvent::Reference(frame.reference));
             }
-            if frame.next_cell == frame.cells {
+            if frame.next_cell == frame.cells || (self.pages_only && header.level == 0) {
                 *self.frames.get_mut(index).ok_or(TreeError::Memory)? = None;
                 self.depth -= 1;
                 continue;
@@ -1121,12 +1129,16 @@ impl<'m> DirectoryTraceState<'m> {
             *self.frames.get_mut(index).ok_or(TreeError::Memory)? = Some(frame);
             let cell = owned_page_cell(&self.page, header, cell_index)?;
             let generation = header.generation;
-            let payload = match cell {
-                Cell::Leaf { key, .. }
-                | Cell::Branch {
-                    upper: Some(key), ..
-                } => overflow_key_payload(key)?,
-                Cell::Branch { upper: None, .. } => None,
+            let payload = if self.pages_only {
+                None
+            } else {
+                match cell {
+                    Cell::Leaf { key, .. }
+                    | Cell::Branch {
+                        upper: Some(key), ..
+                    } => overflow_key_payload(key)?,
+                    Cell::Branch { upper: None, .. } => None,
+                }
             };
             let action = match cell {
                 Cell::Leaf { .. } => TraceCellAction::Leaf {
@@ -1954,6 +1966,7 @@ pub struct DirectoryMutation<V> {
     generation: GraphGeneration,
     validator: V,
     erase_fence_keys: bool,
+    validate_base_values: bool,
 }
 impl<V> DirectoryMutation<V> {
     /// Bind a validator to the exact original root and intended generation.
@@ -1963,11 +1976,19 @@ impl<V> DirectoryMutation<V> {
             generation,
             validator,
             erase_fence_keys: false,
+            validate_base_values: true,
         }
     }
 
-    pub(crate) fn erasing_fence_keys(mut self) -> Self {
+    pub(crate) fn for_erasure(mut self) -> Self {
         self.erase_fence_keys = self.root.kind == TreeKind::KeyFences;
+        // Erase authenticates the records/fences it removes or copies before
+        // staging edits. The other values are carried byte-for-byte from the
+        // admitted root. Adjacency range edits keep their full validator.
+        self.validate_base_values = !matches!(
+            self.root.kind,
+            TreeKind::Nodes | TreeKind::Relationships | TreeKind::KeyFences
+        );
         self
     }
 }
@@ -2308,27 +2329,30 @@ impl<V> BulkEdit<'_, '_, V> {
                     );
                 #[cfg(all(test, feature = "graph-cypher"))]
                 let mut verify_calls = 0;
-                for index in 0..old_count {
-                    resources.step(1)?;
-                    let Cell::Leaf { key, value } = owned_page_cell(old.as_slice(), header, index)?
-                    else {
-                        return Err(TreeError::Invalid("leaf required"));
-                    };
-                    #[cfg(all(test, feature = "graph-cypher"))]
-                    {
-                        verify_calls += 1;
-                    }
-                    self.mutation.validator.verify(
-                        store,
-                        root,
-                        DirectoryEntry {
+                if self.mutation.validate_base_values {
+                    for index in 0..old_count {
+                        resources.step(1)?;
+                        let Cell::Leaf { key, value } =
+                            owned_page_cell(old.as_slice(), header, index)?
+                        else {
+                            return Err(TreeError::Invalid("leaf required"));
+                        };
+                        #[cfg(all(test, feature = "graph-cypher"))]
+                        {
+                            verify_calls += 1;
+                        }
+                        self.mutation.validator.verify(
+                            store,
                             root,
-                            generation: header.generation,
-                            key,
-                            value,
-                        },
-                        resources,
-                    )?;
+                            DirectoryEntry {
+                                root,
+                                generation: header.generation,
+                                key,
+                                value,
+                            },
+                            resources,
+                        )?;
+                    }
                 }
                 #[cfg(all(test, feature = "graph-cypher"))]
                 crate::property_graph::storage::mapping_slot_capture::end_verify(

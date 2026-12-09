@@ -34,6 +34,7 @@ pub(crate) const PURGE_INTENT_FILE: &str = "purge.ze";
 const PURGE_INTENT_TEMP_FILE: &str = ".purge.ze.tmp";
 const WAL_PURGE_TEMP_FILE: &str = ".wal.ze.purge.tmp";
 const DURABLE_ERASE_INTENT: u32 = u32::from_le_bytes(*b"ERAS");
+const OBSOLETE_ROWS_INTENT: u32 = u32::from_le_bytes(*b"OBSO");
 
 type WalImageRecords = (Vec<(u16, Vec<u8>)>, Vec<bool>);
 
@@ -447,6 +448,7 @@ impl From<StoreError> for PurgeError {
 
 pub(crate) struct PurgeIntent {
     fully_durable: bool,
+    obsolete_only: bool,
     token_id: u64,
     ids: Vec<DocId>,
 }
@@ -767,19 +769,20 @@ impl Store {
         vfs: &dyn Vfs,
         writer: &super::StoreWal,
     ) -> Result<PurgeToken, PurgeError> {
-        self.schedule_purge_locked_with_durability(ids, available_bytes, vfs, writer, false)
+        self.schedule_purge_locked_inner(ids, available_bytes, vfs, writer, false)
     }
 
-    fn schedule_purge_locked_with_durability(
+    fn schedule_purge_locked_inner(
         &self,
         ids: &[DocId],
         available_bytes: u64,
         vfs: &dyn Vfs,
         writer: &super::StoreWal,
-        fully_durable: bool,
+        obsolete_only: bool,
     ) -> Result<PurgeToken, PurgeError> {
         let publication = writer.manifest_publication()?;
-        let (token, intent) = self.prepare_purge_intent(ids, available_bytes, vfs)?;
+        let (token, intent) =
+            self.prepare_purge_intent_inner(ids, available_bytes, vfs, obsolete_only)?;
         if token.no_op {
             return Ok(token);
         }
@@ -787,7 +790,7 @@ impl Store {
         let known = intent.ids;
         #[cfg(any(test, feature = "test-seams"))]
         let crash_target_ids = known.iter().map(|id| id.get()).collect::<Vec<_>>();
-        let policy = if fully_durable {
+        let policy = if obsolete_only {
             DurabilityPolicy::FULL
         } else {
             self.durability_policy
@@ -799,7 +802,8 @@ impl Store {
             &PurgeIntent {
                 token_id,
                 ids: known,
-                fully_durable,
+                fully_durable: obsolete_only,
+                obsolete_only,
             },
             policy,
         )?;
@@ -830,11 +834,22 @@ impl Store {
     }
 
     /// Performs every definite purge refusal before a document/node deletion.
+    #[cfg(feature = "graph-cypher")]
     pub(crate) fn prepare_purge_intent(
         &self,
         ids: &[DocId],
         available_bytes: u64,
         vfs: &dyn Vfs,
+    ) -> Result<(PurgeToken, PurgeIntent), PurgeError> {
+        self.prepare_purge_intent_inner(ids, available_bytes, vfs, false)
+    }
+
+    fn prepare_purge_intent_inner(
+        &self,
+        ids: &[DocId],
+        available_bytes: u64,
+        vfs: &dyn Vfs,
+        obsolete_only: bool,
     ) -> Result<(PurgeToken, PurgeIntent), PurgeError> {
         self.require_no_snapshot_views()?;
         let intent_path = self.directory.join(PURGE_INTENT_FILE);
@@ -868,7 +883,27 @@ impl Store {
             .as_ref()
             .cloned()
             .ok_or(StoreError::Closed)?;
-        let sealed = all_sealed_document_matches(&snapshot, &requested)?;
+        let mut sealed = all_sealed_document_matches(&snapshot, &requested)?;
+        if obsolete_only {
+            let mut keep = Vec::with_capacity(sealed.len());
+            for segment in sealed.chunk_by(|left, right| left.segment_index == right.segment_index)
+            {
+                let first = segment.first().ok_or(StoreError::ActiveRowOverflow)?;
+                let alive = snapshot
+                    .all_segments()
+                    .get(first.segment_index)
+                    .ok_or(StoreError::ActiveRowOverflow)?
+                    .alive()
+                    .map_err(StoreError::Segment)?;
+                keep.extend(
+                    segment
+                        .iter()
+                        .filter(|row| !alive.is_alive(row.row as u32))
+                        .copied(),
+                );
+            }
+            sealed = keep;
+        }
         let (known, unknown) = partition_known_ids(requested, &active_state.segment, &sealed);
         enforce_temp_space_for_targets(&snapshot, &sealed, &known, available_bytes)?;
         let token_id = purge_token_id(active_state.generation, &known);
@@ -885,6 +920,7 @@ impl Store {
                 token_id,
                 ids: known,
                 fully_durable: false,
+                obsolete_only: false,
             },
         ))
     }
@@ -911,13 +947,13 @@ impl Store {
         writer: &super::StoreWal,
         original: &SegmentMeta,
         ids: &super::lookup::LookupSet<DocId>,
-        token_id: u64,
+        intent: &PurgeIntent,
         policy: DurabilityPolicy,
     ) -> Result<bool, PurgeError> {
         let _durable_end = writer.durable_end();
         let path = self.directory.join(original.id.file_name());
         let reader = SegmentReader::open(vfs, &path, original.id).map_err(StoreError::Segment)?;
-        let survivors = survivor_rows(&reader, ids)?;
+        let survivors = survivor_rows(&reader, ids, intent.obsolete_only)?;
         if survivors.len() == original.row_count as usize {
             return Ok(false);
         }
@@ -926,7 +962,7 @@ impl Store {
             .max(manifest.generation)
             .checked_add(1)
             .ok_or(StoreError::GenerationOverflow)?;
-        let replacement_id = replacement_segment_id(original.id, token_id, generation);
+        let replacement_id = replacement_segment_id(original.id, intent.token_id, generation);
         let mut replacement = rewrite_segment(
             vfs,
             &self.directory,
@@ -1188,7 +1224,7 @@ impl Store {
         Ok(through)
     }
 
-    /// Physically purges documents with no live revision in this store.
+    /// Physically purges deleted and superseded document rows in this store.
     ///
     /// The durable intent covers every selected document before rewriting
     /// begins. Writable recovery completes a pending intent on reopen.
@@ -1205,7 +1241,7 @@ impl Store {
         self.erase_deleted_documents_locked()
     }
 
-    /// Completes physical purge of document IDs whose rows are all deleted.
+    /// Completes physical purge of obsolete rows while retaining live revisions.
     /// Graph erasure owns the maintenance lock for the whole protocol.
     pub(crate) fn erase_deleted_documents_locked(&self) -> Result<(), PurgeError> {
         let vfs = self.vfs.as_ref();
@@ -1234,12 +1270,12 @@ impl Store {
                 component: "WAL writer",
             })?;
         let writer = wal.as_mut().ok_or(StoreError::ReadOnly)?;
-        let ids = self.dead_document_ids_for_erase()?;
+        let ids = self.obsolete_document_ids_for_erase()?;
         if !ids.is_empty() {
             if self.durability_policy != DurabilityPolicy::FULL {
                 self.sync_erase_baseline(vfs, false)?;
             }
-            let token = self.schedule_purge_locked_with_durability(
+            let token = self.schedule_purge_locked_inner(
                 &ids,
                 self.available_purge_bytes()?,
                 vfs,
@@ -1270,7 +1306,7 @@ impl Store {
         sync_directory(vfs, &self.directory, DurabilityPolicy::FULL)
     }
 
-    fn dead_document_ids_for_erase(&self) -> Result<Vec<DocId>, StoreError> {
+    pub(crate) fn obsolete_document_ids_for_erase(&self) -> Result<Vec<DocId>, StoreError> {
         let active = self
             .active
             .lock()
@@ -1286,27 +1322,10 @@ impl Store {
             })?;
         let sealed = snapshot.as_ref().ok_or(StoreError::Closed)?.all_segments();
         let alive = active.alive()?;
-        let live_active = super::lookup::set(
-            &active
-                .doc_ids()
-                .iter()
-                .copied()
-                .zip(0_u32..)
-                .filter_map(|(id, row)| alive.is_alive(row).then_some(id))
-                .collect::<Vec<_>>(),
-        );
         let mut ids = std::collections::BTreeSet::new();
-        let mut offer = |id| -> Result<(), StoreError> {
-            if !super::lookup::contains(&live_active, &id)
-                && delete_is_covered_by_manifest(sealed, id, true)?
-            {
-                ids.insert(id);
-            }
-            Ok(())
-        };
         for (id, row) in active.doc_ids().iter().copied().zip(0_u32..) {
             if !alive.is_alive(row) {
-                offer(id)?;
+                ids.insert(id);
             }
         }
         for segment in sealed {
@@ -1317,7 +1336,7 @@ impl Store {
                         .document_version(row as usize)
                         .map_err(StoreError::Segment)?
                 {
-                    offer(version.doc_id())?;
+                    ids.insert(version.doc_id());
                 }
             }
         }
@@ -1457,7 +1476,7 @@ impl Store {
                 writer,
                 &original,
                 &purge_ids,
-                token.id,
+                &intent,
                 policy,
             )? {
                 rewritten = rewritten.saturating_add(1);
@@ -1465,32 +1484,19 @@ impl Store {
         }
         sweep_purge_orphans(vfs, &self.directory, &manifest, policy)?;
 
-        let active_has_target = active_state
-            .segment
-            .doc_ids()
-            .iter()
-            .any(|id| super::lookup::contains(&purge_ids, id));
-        let mut next_active = if active_has_target {
-            let (purged, removed) =
-                active_state
-                    .segment
-                    .purge(&intent.ids, &self.accounting, &self.tokenizer)?;
-            if removed == 0 {
-                return Err(PurgeError::IntentDecode(
-                    "active purge target disappeared during admission".to_owned(),
-                ));
-            }
+        let (mut next_active, removed) = active_state.segment.purge(
+            &intent.ids,
+            intent.obsolete_only,
+            &self.accounting,
+            &self.tokenizer,
+        )?;
+        let active_has_target = removed != 0;
+        if active_has_target {
             active_state.generation = active_state
                 .generation
                 .checked_add(1)
                 .ok_or(StoreError::GenerationOverflow)?;
-            purged
-        } else {
-            active_state
-                .segment
-                .purge(&[], &self.accounting, &self.tokenizer)?
-                .0
-        };
+        }
         let (records, tombstoned) = active_wal_records(&next_active)?;
         if manifest.generation < active_state.generation {
             self.commit_bumped_manifest(
@@ -1640,6 +1646,7 @@ pub(crate) fn namespace_purge_intent(
             token_id: xxh3_64(&transaction.to_le_bytes()),
             ids,
             fully_durable: false,
+            obsolete_only: false,
         },
         DurabilityPolicy::new(
             crate::lifecycle::durability::DurabilityMode::Durable,
@@ -1703,7 +1710,9 @@ fn write_intent(
         Vec::with_capacity(16_usize.saturating_add(intent.ids.len().saturating_mul(16)));
     payload.extend_from_slice(&intent.token_id.to_le_bytes());
     payload.extend_from_slice(&count.to_le_bytes());
-    let flags = if intent.fully_durable {
+    let flags = if intent.obsolete_only {
+        OBSOLETE_ROWS_INTENT
+    } else if intent.fully_durable {
         DURABLE_ERASE_INTENT
     } else {
         0
@@ -1749,9 +1758,10 @@ pub(crate) fn read_intent(vfs: &dyn Vfs, directory: &Path) -> Result<PurgeIntent
     .map_err(PurgeError::IntentFormat)?;
     let token_id = read_u64(decoded.payload, 0)?;
     let count = read_u32(decoded.payload, 8)? as usize;
-    let fully_durable = match read_u32(decoded.payload, 12)? {
-        0 => false,
-        DURABLE_ERASE_INTENT => true,
+    let (fully_durable, obsolete_only) = match read_u32(decoded.payload, 12)? {
+        0 => (false, false),
+        DURABLE_ERASE_INTENT => (true, false),
+        OBSOLETE_ROWS_INTENT => (true, true),
         _ => {
             return Err(PurgeError::IntentDecode(
                 "unknown purge intent flags".to_owned(),
@@ -1787,6 +1797,7 @@ pub(crate) fn read_intent(vfs: &dyn Vfs, directory: &Path) -> Result<PurgeIntent
         token_id,
         ids,
         fully_durable,
+        obsolete_only,
     })
 }
 
@@ -1884,11 +1895,20 @@ fn cleanup_replacement_segments(
 fn survivor_rows(
     reader: &SegmentReader,
     ids: &super::lookup::LookupSet<DocId>,
+    obsolete_only: bool,
 ) -> Result<Vec<usize>, PurgeError> {
+    let alive = obsolete_only
+        .then(|| reader.alive())
+        .transpose()
+        .map_err(StoreError::Segment)?;
     let mut survivors = Vec::with_capacity(reader.meta().row_count as usize);
     for row in 0..reader.meta().row_count as usize {
         let version = reader.document_version(row).map_err(StoreError::Segment)?;
-        if version.is_none_or(|version| !super::lookup::contains(ids, &version.doc_id())) {
+        if alive
+            .as_ref()
+            .is_some_and(|alive| alive.is_alive(row as u32))
+            || version.is_none_or(|version| !super::lookup::contains(ids, &version.doc_id()))
+        {
             survivors.push(row);
         }
     }
@@ -2925,7 +2945,7 @@ mod tests {
             ids.extend([DocId::new(0), DocId::new(u128::MAX)]);
             super::super::lookup::take_work();
             let requested = super::super::lookup::set(&ids);
-            let survivors = super::survivor_rows(reader, &requested).expect("survivors");
+            let survivors = super::survivor_rows(reader, &requested, false).expect("survivors");
             let work = super::super::lookup::take_work();
             assert_eq!(
                 survivors,
@@ -3013,6 +3033,7 @@ mod tests {
             .expect("derived durability");
         let intent = PurgeIntent {
             fully_durable: false,
+            obsolete_only: false,
             token_id: 0x0102_0304_0506_0708,
             ids: vec![DocId::new(11), DocId::new(12)],
         };

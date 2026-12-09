@@ -173,13 +173,12 @@ pub(crate) fn relocate_ranges<'m>(
     resume: &mut Option<[u8; 40]>,
     byte_limit: u64,
     copied_bytes: &mut u64,
+    erase: bool,
     memory: &'m StorageMemory<'m>,
     r: &mut TreeResources<'_>,
-) -> Result<StorageBuffer<'m, RangeReplacement>, TreeError> {
-    let mut keys = StorageBuffer::new(
-        memory,
-        crate::property_graph::storage::consolidation::RELOCATION_LIMIT + 1 + swept.len() * 2,
-    )?;
+) -> Result<(StorageBuffer<'m, RangeReplacement>, bool), TreeError> {
+    let relocation_limit = crate::property_graph::storage::consolidation::RELOCATION_LIMIT;
+    let mut keys = StorageBuffer::new(memory, relocation_limit + 1 + swept.len() * 2)?;
     // Locate every required swept copy directly; ordinary relocation/pending
     // selection below visits only a resumable window of unrelated ranges.
     for row in swept {
@@ -217,15 +216,18 @@ pub(crate) fn relocate_ranges<'m>(
             keys.push(key)?;
         }
     }
+    let mut more = false;
     let mut pending: Option<(usize, [u8; 40])> = None;
     #[cfg(any(test, feature = "test-seams"))]
     let mut qualification_candidates = Vec::new();
     {
-        let lower = *resume;
+        let lower = if erase { None } else { *resume };
         let mut scan =
             DirectoryCursor::seek(&*sink, root, lower.as_ref().map(|key| key.as_slice()), r)?;
         let mut visits = 0;
-        while visits < crate::property_graph::storage::consolidation::SWEEP_VISIT_LIMIT {
+        while (erase && !drain.is_empty())
+            || (!erase && visits < crate::property_graph::storage::consolidation::SWEEP_VISIT_LIMIT)
+        {
             let Some(entry) = scan.next_entry(r)? else {
                 *resume = None;
                 break;
@@ -254,13 +256,14 @@ pub(crate) fn relocate_ranges<'m>(
                 let next = copied_bytes.checked_add(bytes).ok_or(TreeError::Work)?;
                 // Leftover ranges keep their pack marked; the next cycle
                 // drains them. The spare slot is the pending merge's.
-                if keys.as_slice().len()
-                    < crate::property_graph::storage::consolidation::RELOCATION_LIMIT
+                if keys.as_slice().len() < relocation_limit
                     && (*copied_bytes == 0 || next <= byte_limit)
                 {
                     keys.push(key)?;
                     *copied_bytes = next;
                     relocated = true;
+                } else {
+                    more = true;
                 }
             }
             #[cfg(any(test, feature = "test-seams"))]
@@ -271,7 +274,8 @@ pub(crate) fn relocate_ranges<'m>(
             {
                 qualification_candidates.push((key, descriptor.pending_count()));
             }
-            if !relocated
+            if !erase
+                && !relocated
                 && descriptor.pending_count() > 0
                 && pending.is_none_or(|(count, _)| descriptor.pending_count() > count)
             {
@@ -316,7 +320,7 @@ pub(crate) fn relocate_ranges<'m>(
             rewrite_range(sink, root, context, key, swept, memory, r)?,
         ))?;
     }
-    Ok(replacements)
+    Ok((replacements, more))
 }
 
 fn rewrite_range(

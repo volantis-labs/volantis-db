@@ -383,6 +383,28 @@ where
     C: RecordCatalog<S>,
     V: TraceReferenceVisitor,
 {
+    trace_graph_state_inner(
+        source, catalog, roots, sequence, document, scratch, visitor, false, resources,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trace_graph_state_inner<S, C, V>(
+    source: &S,
+    catalog: &C,
+    roots: GraphRoots,
+    sequence: u64,
+    document: Option<&crate::epoch::EmbeddingTower>,
+    scratch: &mut RangeScratch<'_>,
+    visitor: &mut V,
+    erase: bool,
+    resources: &mut TreeResources<'_>,
+) -> Result<u64, TreeError>
+where
+    S: TraceEntrySource<C>,
+    C: RecordCatalog<S>,
+    V: TraceReferenceVisitor,
+{
     let mut emitted = 0_u64;
     for kind in [
         TreeKind::Nodes,
@@ -412,10 +434,21 @@ where
                     #[cfg(all(test, feature = "graph-cypher"))]
                     crate::property_graph::storage::preparation_work_capture::leaf(1);
                     cursor.with_leaf(leaf, resources, |entry, resources| {
-                        trace_directory_entry(
-                            source, catalog, kind, root, sequence, document, scratch, entry,
-                            visitor, resources,
-                        )
+                        if erase
+                            && matches!(
+                                kind,
+                                TreeKind::Nodes | TreeKind::Relationships | TreeKind::KeyFences
+                            )
+                        {
+                            trace_erase_payloads(
+                                source, catalog, kind, root, document, entry, visitor, resources,
+                            )
+                        } else {
+                            trace_directory_entry(
+                                source, catalog, kind, root, sequence, document, scratch, entry,
+                                visitor, resources,
+                            )
+                        }
                     })?;
                 }
                 DirectoryTraceEvent::Done => break,
@@ -423,6 +456,53 @@ where
         }
     }
     Ok(emitted)
+}
+
+/// The exclusive erase proof follows the same physical references as ordinary
+/// reclamation. Its admitted records are already verified by publication or
+/// replay, so it can read their locators without reinterpreting live contents.
+#[allow(clippy::too_many_arguments)]
+fn trace_erase_payloads<S, C, V>(
+    source: &S,
+    catalog: &C,
+    kind: TreeKind,
+    root: DirectoryRoot,
+    document: Option<&crate::epoch::EmbeddingTower>,
+    entry: DirectoryEntry<'_>,
+    visitor: &mut V,
+    resources: &mut TreeResources<'_>,
+) -> Result<(), TreeError>
+where
+    S: TraceEntrySource<C>,
+    C: RecordCatalog<S>,
+    V: TraceReferenceVisitor,
+{
+    use crate::property_graph::storage::records::{
+        EraseRecord, erase_fence_payloads, erase_record,
+    };
+    let generation = entry.creation_generation();
+    let store = root.store();
+    trace_key(entry.key(), source, store, generation, visitor, resources)?;
+    let payloads = if kind == TreeKind::KeyFences {
+        erase_fence_payloads(entry.value())?
+    } else {
+        let reference = PayloadRef::decode(entry.value())?;
+        trace_payload(reference, source, store, generation, visitor, resources)?;
+        let record = PayloadSlice::new(source, store, generation, reference);
+        match erase_record(record, resources)? {
+            EraseRecord::Node(_, payloads) | EraseRecord::Relationship(_, _, _, payloads) => {
+                payloads.map(Some)
+            }
+            EraseRecord::Tombstone => {
+                return source
+                    .trace_record_entry(catalog, kind, root, document, entry, visitor, resources);
+            }
+        }
+    };
+    for payload in payloads.into_iter().flatten() {
+        trace_payload(payload, source, store, generation, visitor, resources)?;
+    }
+    resources.step(1)
 }
 
 #[allow(
@@ -439,6 +519,7 @@ pub(crate) fn trace_graph_bundle<'s, 'lease, 'm, T: SpillIo>(
     mark: &mut SpillMark<'m>,
     sink: &mut T,
     census: Option<&mut [crate::property_graph::storage::consolidation::PackCensus]>,
+    erase: bool,
     resources: &mut TreeResources<'_>,
 ) -> Result<u64, TreeError> {
     struct Visitor<'a, 'm, T> {
@@ -478,7 +559,7 @@ pub(crate) fn trace_graph_bundle<'s, 'lease, 'm, T: SpillIo>(
         }
     }
     let mut visitor = Visitor { mark, sink, census };
-    trace_graph_state(
+    trace_graph_state_inner(
         source,
         catalog,
         roots,
@@ -486,6 +567,7 @@ pub(crate) fn trace_graph_bundle<'s, 'lease, 'm, T: SpillIo>(
         document,
         scratch,
         &mut visitor,
+        erase,
         resources,
     )
 }
