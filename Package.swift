@@ -20,9 +20,9 @@ let useLocalXCFramework = environment["ZE_USE_LOCAL_XCFRAMEWORK"] == "1"
 // fails the release when this literal disagrees with the archive it attaches,
 // and prints the value to pin. `scripts/xcframework/build.sh` only reports a
 // local mismatch.
-let binaryChecksum = "62b37f040ce8ae707a0b214a91b087dda7063a906ef2ae285a68b90429a75b63" // ze:xcframework-checksum
+let binaryChecksum = "2cc7f6088bc452982a2696b70b8b2f0ae5d54f76305828a28b3c5dd9ef18cd2f" // ze:xcframework-checksum
 
-let graphBinaryChecksum = "b8125071e44433a4a14a9238d83b00e8dfeefd9a6731249ba3fb893905e54d5d" // ze:graph-xcframework-checksum
+let graphBinaryChecksum = "45cda17633fa2fb6545664d80a3cba72cd26085bf211555d72474b82e40edfdf" // ze:graph-xcframework-checksum
 
 // Framework discovery uses the framework's name; preserve the public C import
 // through a source re-export when selecting the dynamic full artifact.
