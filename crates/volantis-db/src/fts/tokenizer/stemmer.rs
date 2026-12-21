@@ -52,15 +52,14 @@ const fn is_li_ending(value: char) -> bool {
     )
 }
 
+/// Compares from the last character. Most words fail on that first
+/// comparison, and the stemmer makes about 66 suffix checks for each word.
 fn ends_with(word: &[char], suffix: &str) -> bool {
-    let suffix_length = suffix.chars().count();
-    if word.len() < suffix_length {
-        return false;
-    }
-    word.iter()
-        .skip(word.len() - suffix_length)
-        .copied()
-        .eq(suffix.chars())
+    let mut tail = word.iter().rev();
+    suffix
+        .chars()
+        .rev()
+        .all(|expected| tail.next() == Some(&expected))
 }
 
 /// Computes the R1 and R2 region starts, in character indices.
@@ -79,8 +78,10 @@ fn regions(word: &[char]) -> (usize, usize) {
 }
 
 fn starts_with(word: &[char], prefix: &str) -> bool {
-    let prefix_length = prefix.chars().count();
-    word.len() >= prefix_length && word.iter().take(prefix_length).copied().eq(prefix.chars())
+    let mut head = word.iter();
+    prefix
+        .chars()
+        .all(|expected| head.next() == Some(&expected))
 }
 
 /// Returns the index after the first non-vowel that follows a vowel.
@@ -190,7 +191,7 @@ fn invariant_after_step_1a(word: &[char]) -> bool {
 }
 
 fn slice_equals(word: &[char], text: &str) -> bool {
-    word.len() == text.chars().count() && word.iter().copied().eq(text.chars())
+    word.iter().copied().eq(text.chars())
 }
 
 /// Stems one already-folded lowercase term.
