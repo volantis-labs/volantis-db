@@ -26,22 +26,22 @@ pub struct NeighbourOptions<'a> {
     pub filter: Option<&'a QueryFilter>,
 }
 
+/// Visits the chunk vectors of one stored row: its metadata envelope and
+/// its source text.
 fn visit_vectors(
-    doc: &StoredDocument,
+    metadata: &[u8],
+    text: Option<&str>,
     dims: usize,
     control: &QueryControl,
     mut visit: impl FnMut(usize, &[u8]) -> Result<(), QueryError>,
 ) -> Result<(), QueryError> {
-    let row = decode_row(doc.metadata.as_deref().unwrap_or_default()).map_err(QueryError::Store)?;
+    let row = decode_row(metadata).map_err(QueryError::Store)?;
     // A pending or empty row has no stored vector: it is never a neighbour,
     // and as a source it has no chunk to compare.
     if row.state != EmbeddedRowState::Ready {
         return Ok(());
     }
-    let source = doc
-        .text
-        .as_deref()
-        .ok_or_else(|| QueryError::Store(invalid("missing embedded source")))?;
+    let source = text.ok_or_else(|| QueryError::Store(invalid("missing embedded source")))?;
     let mut data = row.chunks;
     if data.is_empty() {
         return Err(QueryError::Store(invalid("missing embedded chunks")));
@@ -93,8 +93,8 @@ impl Store {
     }
 
     /// Scans eligible stored chunks once for the batch. Returns one ranked list
-    /// in input order, including for duplicate sources. All reads must agree on
-    /// the generation. Cancellation or timeout discards the entire result.
+    /// in input order, including for duplicate sources. All reads use one
+    /// pinned generation. Cancellation or timeout discards the entire result.
     pub fn nearest_chunks_batch(
         &self,
         sources: &[(DocId, Option<usize>)],
@@ -119,40 +119,36 @@ impl Store {
         });
         let fields = DocumentFields::TEXT | DocumentFields::METADATA | DocumentFields::CHUNKS;
         let dims = self.embedded_dims().map_err(QueryError::Store)?;
-        let mut generation = None;
-        let mut check_generation = |current| {
-            let first = *generation.get_or_insert(current);
-            if first == current {
-                Ok(())
-            } else {
-                Err(QueryError::Store(StoreError::ScanStale {
-                    cursor_generation: first,
-                    current_generation: current,
-                }))
-            }
-        };
+        let mut groups = vec![Vec::new(); sources.len()];
+        if sources.is_empty() {
+            return Ok(groups);
+        }
+        let pinned = self.pin_rows(&control)?;
         let mut vectors = Vec::with_capacity(sources.len());
         for batch in sources.chunks(64) {
             control.checkpoint()?;
             let ids: Vec<_> = batch.iter().map(|(id, _)| *id).collect();
-            let (current, docs) = self
-                .get_documents_with_generation(&ids, fields)
-                .map_err(QueryError::Store)?;
-            check_generation(current)?;
+            let docs = pinned.documents(&ids, fields).map_err(QueryError::Store)?;
             for (&(id, chunk), doc) in batch.iter().zip(docs) {
                 let doc = doc.ok_or(QueryError::Store(StoreError::NeighbourSourceNotFound {
                     id,
                     chunk: None,
                 }))?;
                 let mut selected = Vec::new();
-                visit_vectors(&doc, dims, &control, |ordinal, bytes| {
-                    if chunk.is_none_or(|n| n == ordinal) {
-                        let mut vector = Vec::with_capacity(dims);
-                        decode(bytes, &mut vector);
-                        selected.push(vector);
-                    }
-                    Ok(())
-                })?;
+                visit_vectors(
+                    doc.metadata.as_deref().unwrap_or_default(),
+                    doc.text.as_deref(),
+                    dims,
+                    &control,
+                    |ordinal, bytes| {
+                        if chunk.is_none_or(|n| n == ordinal) {
+                            let mut vector = Vec::with_capacity(dims);
+                            decode(bytes, &mut vector);
+                            selected.push(vector);
+                        }
+                        Ok(())
+                    },
+                )?;
                 if selected.is_empty() {
                     return Err(QueryError::Store(StoreError::NeighbourSourceNotFound {
                         id,
@@ -162,53 +158,42 @@ impl Store {
                 vectors.push((id, selected));
             }
         }
-        let mut groups = vec![Vec::new(); sources.len()];
-        if sources.is_empty() {
-            return Ok(groups);
-        }
         let mut candidate = Vec::with_capacity(dims);
-        let mut cursor = None;
-        loop {
-            let page = self.embedded_page(fields, cursor, options.filter, &control)?;
-            check_generation(page.generation)?;
-            for doc in page.documents {
-                visit_vectors(&doc, dims, &control, |chunk, bytes| {
-                    decode(bytes, &mut candidate);
-                    for ((source, selected), hits) in vectors.iter().zip(&mut groups) {
-                        if !options.include_source && *source == doc.doc_id {
-                            continue;
-                        }
-                        let mut best = f64::NEG_INFINITY;
-                        for vector in selected {
-                            control.checkpoint()?;
-                            let distance = vector
-                                .iter()
-                                .zip(&candidate)
-                                .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
-                                .sum::<f64>();
-                            best = best.max(-distance);
-                        }
-                        if options.threshold.is_some_and(|t| best <= t) {
-                            continue;
-                        }
-                        hits.push(ChunkNeighbour {
-                            id: doc.doc_id,
-                            chunk,
-                            score: best,
-                        });
-                        // Bound scratch space for top-k while scanning the corpus only once.
-                        if hits.len() == limit.saturating_mul(2) {
-                            rank(hits, limit);
-                        }
+        pinned.for_each(options.filter, |row| {
+            let id = row.version.doc_id();
+            visit_vectors(row.metadata, row.text, dims, &control, |chunk, bytes| {
+                decode(bytes, &mut candidate);
+                for ((source, selected), hits) in vectors.iter().zip(&mut groups) {
+                    if !options.include_source && *source == id {
+                        continue;
                     }
-                    Ok(())
-                })?;
-            }
-            cursor = page.continuation;
-            if cursor.is_none() {
-                break;
-            }
-        }
+                    let mut best = f64::NEG_INFINITY;
+                    for vector in selected {
+                        control.checkpoint()?;
+                        let distance = vector
+                            .iter()
+                            .zip(&candidate)
+                            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+                            .sum::<f64>();
+                        best = best.max(-distance);
+                    }
+                    if options.threshold.is_some_and(|t| best <= t) {
+                        continue;
+                    }
+                    hits.push(ChunkNeighbour {
+                        id,
+                        chunk,
+                        score: best,
+                    });
+                    // Bound scratch space for top-k while scanning the corpus only once.
+                    if hits.len() == limit.saturating_mul(2) {
+                        rank(hits, limit);
+                    }
+                }
+                Ok(())
+            })?;
+            Ok(ControlFlow::Continue(()))
+        })?;
         for hits in &mut groups {
             control.checkpoint()?;
             rank(hits, limit);

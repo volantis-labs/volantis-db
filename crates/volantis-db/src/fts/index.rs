@@ -621,6 +621,39 @@ impl SegmentIndex {
         Ok(row)
     }
 
+    /// Appends one [`DEFAULT_FIELD`] text as the next dense row and keeps only
+    /// the postings of the terms that `keep` accepts.
+    ///
+    /// The row keeps its complete analyzed length. BM25 reads only the
+    /// document lengths, the corpus totals and the postings of the query
+    /// terms, so a query over kept terms scores exactly as it does over the
+    /// complete index from [`Self::push_document`]. Use this for an index
+    /// that serves one known query and is then dropped: it does not build or
+    /// seal the postings of any other term.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::push_document`].
+    pub(crate) fn push_text_for_terms(
+        &mut self,
+        analyzer: &Analyzer,
+        text: &str,
+        keep: impl Fn(&str) -> bool,
+    ) -> Result<u32, IndexError> {
+        let row = self.row_count;
+        let tokens = analyzer.analyze(text);
+        self.accumulate_kept(
+            row,
+            DEFAULT_FIELD,
+            &tokens,
+            Placement::Append,
+            &mut |_, _| Ok::<(), IndexError>(()),
+            &keep,
+        )?;
+        self.finish_row();
+        Ok(row)
+    }
+
     /// Replaces one existing row's document in place.
     ///
     /// `previous` must be the document the row was indexed from. The row's
@@ -796,6 +829,20 @@ impl SegmentIndex {
         placement: Placement,
         reserve: &mut impl FnMut(&mut Self, usize) -> Result<(), E>,
     ) -> Result<(), E> {
+        self.accumulate_kept(row, field, tokens, placement, reserve, &|_| true)
+    }
+
+    /// As [`Self::accumulate`], but stores postings only for the terms that
+    /// `keep` accepts. The field length always counts every token.
+    fn accumulate_kept<E: From<IndexError>>(
+        &mut self,
+        row: u32,
+        field: FieldId,
+        tokens: &[Token],
+        placement: Placement,
+        reserve: &mut impl FnMut(&mut Self, usize) -> Result<(), E>,
+        keep: &impl Fn(&str) -> bool,
+    ) -> Result<(), E> {
         count_tokens_indexed(tokens.len());
         // Position count is the analyzed length: stacked variants share
         // a position and must not inflate the document length, or avgdl
@@ -814,6 +861,7 @@ impl SegmentIndex {
         // did, and a group's positions arrive already sorted.
         let mut scratch: Vec<(&str, u32)> = tokens
             .iter()
+            .filter(|token| keep(token.term.as_str()))
             .map(|token| (token.term.as_str(), token.position))
             .collect();
         scratch.sort_unstable();
@@ -1564,6 +1612,54 @@ mod tests {
             assert_eq!(row, u32::try_from(expected).expect("small"));
         }
         assert_eq!(segment.row_count(), 3);
+    }
+
+    #[test]
+    fn a_term_filtered_segment_scores_its_terms_as_the_complete_segment() {
+        use crate::fts::search::{TermQuery, search};
+        let analyzer = analyzer();
+        // Unequal lengths, a repeated term, a row with no query term and a
+        // row with no token.
+        let texts = [
+            "bronze airship above the bronze city",
+            "copper kettle",
+            "an airship, a harbour and a long quiet evening near the water",
+            "...",
+            "bronze",
+        ];
+        let terms: Vec<Vec<u8>> = analyzer
+            .analyze("bronze airship absent")
+            .into_iter()
+            .map(|token| token.term.into_bytes())
+            .collect();
+        let query = TermQuery::flat(terms, &[DEFAULT_FIELD]);
+        let mut filtered = SegmentIndex::new();
+        for text in texts {
+            filtered
+                .push_text_for_terms(&analyzer, text, |term| {
+                    query.terms.iter().any(|kept| kept == term.as_bytes())
+                })
+                .expect("indexable");
+        }
+        let complete = segment_of(&analyzer, &texts);
+        // Only query terms hold postings; each row keeps its full length.
+        assert!(filtered.postings().count() < complete.postings().count());
+        assert!(
+            filtered
+                .postings()
+                .all(|(key, _)| query.terms.contains(&key.term))
+        );
+        assert_eq!(filtered.total_tokens(), complete.total_tokens());
+        let ranked = |segment: SegmentIndex| {
+            let mut index = LexicalIndex::new();
+            index.push_segment(segment).expect("seals");
+            search(&index, &query, texts.len(), Default::default())
+                .expect("scores")
+                .hits
+        };
+        let expected = ranked(complete);
+        assert_eq!(expected.len(), 3);
+        assert_eq!(ranked(filtered), expected);
     }
 
     #[test]
