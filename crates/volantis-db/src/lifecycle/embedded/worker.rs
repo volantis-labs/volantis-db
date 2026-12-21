@@ -14,10 +14,6 @@ use std::time::{Duration, Instant};
 const BATCH_ROWS: usize = 32;
 /// Most source bytes in one document-tower call; one longer row still runs alone.
 const BATCH_BYTES: usize = 1 << 20;
-/// Rows read per scan page while the worker looks for pending rows.
-const PAGE_ROWS: usize = 256;
-/// Attempts to read pending rows when writes keep moving the generation.
-const STALE_RETRIES: usize = 16;
 
 /// Last failure of the worker. The values are stable across the C ABI.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -323,87 +319,69 @@ impl Store {
         Ok(())
     }
 
+    /// Counts the live pending rows of one generation. It reads only the
+    /// state header of each row.
     fn count_pending_rows(&self) -> Result<u64, StoreError> {
-        let mut last = None;
-        for _ in 0..STALE_RETRIES {
-            match self.scan_pending(usize::MAX, usize::MAX) {
-                Ok((count, _)) => return Ok(count),
-                Err(QueryError::Store(error @ StoreError::ScanStale { .. })) => last = Some(error),
-                Err(QueryError::Store(error)) => return Err(error),
-                Err(error) => return Err(invalid(error.to_string())),
-            }
+        let control = QueryControl::Cancel(crate::lifecycle::CancelToken::new());
+        let mut count = 0_u64;
+        let counted = self.pin_rows(&control).and_then(|pinned| {
+            pinned.for_each(None, |row| {
+                let stored = decode_row(row.metadata).map_err(QueryError::Store)?;
+                if stored.state == EmbeddedRowState::Pending {
+                    count = count.saturating_add(1);
+                }
+                Ok(ControlFlow::Continue(()))
+            })
+        });
+        match counted {
+            Ok(()) => Ok(count),
+            Err(QueryError::Store(error)) => Err(error),
+            Err(error) => Err(invalid(error.to_string())),
         }
-        Err(last.unwrap_or(StoreError::Closed))
     }
 
-    /// Reads pending rows at one generation: the live pending count and up
-    /// to `rows` rows or `bytes` source bytes of them.
-    fn scan_pending(
-        &self,
-        rows: usize,
-        bytes: usize,
-    ) -> Result<(u64, Vec<PendingRow>), QueryError> {
+    /// Reads the first pending rows of one generation in storage order: up
+    /// to `rows` rows or `bytes` source bytes of them. It copies only the
+    /// rows it returns and stops when the batch has `rows` rows.
+    fn read_pending_batch(&self, rows: usize, bytes: usize) -> Result<Vec<PendingRow>, QueryError> {
         let control = QueryControl::Cancel(crate::lifecycle::CancelToken::new());
-        let fields = DocumentFields::TEXT
-            | DocumentFields::ATTRIBUTES
-            | DocumentFields::METADATA
-            | DocumentFields::CHUNKS;
-        let mut cursor = None;
-        let mut count = 0_u64;
+        let pinned = self.pin_rows(&control)?;
         let mut batch = Vec::new();
         let mut used = 0_usize;
-        loop {
-            let mut request = DocumentScanRequest::new(PAGE_ROWS, fields, control.clone());
-            if let Some(cursor) = cursor {
-                request = request.with_cursor(cursor);
+        pinned.for_each(None, |row| {
+            let stored = decode_row(row.metadata).map_err(QueryError::Store)?;
+            if stored.state != EmbeddedRowState::Pending {
+                return Ok(ControlFlow::Continue(()));
             }
-            let page = self.scan_documents(request)?;
-            for doc in page.documents {
-                let row = decode_row(doc.metadata.as_deref().unwrap_or_default())
-                    .map_err(QueryError::Store)?;
-                if row.state != EmbeddedRowState::Pending {
-                    continue;
-                }
-                count = count.saturating_add(1);
-                let text = doc.text.clone().unwrap_or_default();
-                let full = batch.len() >= rows
-                    || (!batch.is_empty() && used.saturating_add(text.len()) > bytes);
-                if full {
-                    continue;
-                }
-                used = used.saturating_add(text.len());
-                let caller = row.caller.to_vec();
-                batch.push(PendingRow {
-                    version: crate::ingest::DocumentVersion::new(doc.doc_id, doc.revision),
-                    timestamp: doc.timestamp,
-                    text,
-                    attributes: doc.attributes.unwrap_or_default(),
-                    caller,
-                    claim: doc.metadata.unwrap_or_default(),
-                });
+            let text = row.text.unwrap_or_default();
+            // A row that does not fit the byte limit waits for a later batch.
+            if !batch.is_empty() && used.saturating_add(text.len()) > bytes {
+                return Ok(ControlFlow::Continue(()));
             }
-            cursor = page.continuation;
-            if cursor.is_none() {
-                return Ok((count, batch));
-            }
-        }
+            used = used.saturating_add(text.len());
+            batch.push(PendingRow {
+                version: row.version,
+                timestamp: row.timestamp,
+                text: text.to_owned(),
+                attributes: pinned.attributes(row.locator).map_err(QueryError::Store)?,
+                caller: stored.caller.to_vec(),
+                claim: row.metadata.to_vec(),
+            });
+            Ok(if batch.len() >= rows {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        })?;
+        Ok(batch)
     }
 
     /// Embeds one bounded batch of pending rows and commits the completions
     /// that still match their live rows.
     fn embed_pending_batch(&self) -> Result<BatchOutcome, EmbeddingErrorCode> {
-        let mut batch = None;
-        for _ in 0..STALE_RETRIES {
-            match self.scan_pending(BATCH_ROWS, BATCH_BYTES) {
-                Ok((_, rows)) => {
-                    batch = Some(rows);
-                    break;
-                }
-                Err(QueryError::Store(StoreError::ScanStale { .. })) => {}
-                Err(_) => return Err(EmbeddingErrorCode::Store),
-            }
-        }
-        let rows = batch.ok_or(EmbeddingErrorCode::Store)?;
+        let rows = self
+            .read_pending_batch(BATCH_ROWS, BATCH_BYTES)
+            .map_err(|_| EmbeddingErrorCode::Store)?;
         if rows.is_empty() {
             return Ok(BatchOutcome::Idle);
         }

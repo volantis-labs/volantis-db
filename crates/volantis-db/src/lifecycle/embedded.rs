@@ -1,5 +1,6 @@
 //! Text embedding in a normal Store namespace.
 mod neighbours;
+mod rows;
 mod worker;
 pub use neighbours::{ChunkNeighbour, NeighbourOptions};
 pub(crate) use worker::EmbeddingWorker;
@@ -9,7 +10,7 @@ use super::*;
 use crate::epoch::{EmbedderError, EmbeddingEpoch, StoreEpoch};
 use crate::ingest::{DocumentVersion, IngestDocument};
 use crate::meta::{ColumnId, PredicateValue};
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 /// The two model towers registered for this namespace. Document byte offsets
 /// index the original UTF-8 input, before tokenization or normalization.
@@ -786,30 +787,9 @@ impl Store {
         Ok(())
     }
 
-    fn embedded_page(
-        &self,
-        fields: DocumentFields,
-        cursor: Option<DocumentScanCursor>,
-        filter: Option<&QueryFilter>,
-        control: &QueryControl,
-    ) -> Result<DocumentScanPage, QueryError> {
-        let mut request = DocumentScanRequest::new(256, fields, control.clone());
-        if let Some(predicate) = filter.and_then(|f| f.predicate.as_ref()) {
-            request = request.with_predicate(predicate);
-        }
-        if let Some(cursor) = cursor {
-            request = request.with_cursor(cursor);
-        }
-        let mut page = self.scan_documents(request)?;
-        if let Some(ids) = filter.and_then(|f| f.eligible_ids.as_ref()) {
-            page.documents
-                .retain(|doc| ids.numeric.binary_search(&doc.doc_id).is_ok());
-        }
-        Ok(page)
-    }
-
-    /// Ranks the chunks of eligible documents. A concurrent mutation between
-    /// scan pages fails the request with ScanStale, never mixing revisions.
+    /// Ranks the chunks of eligible documents. The whole call reads one
+    /// pinned generation: a concurrent mutation cannot mix revisions and
+    /// cannot fail the request.
     pub fn query_embedded(
         &self,
         text: &str,
@@ -837,6 +817,10 @@ impl Store {
     /// Ranks chunks and counts eligible pending rows at one generation. A
     /// pending row is one lexical candidate over its whole source and never a
     /// dense candidate; hybrid fusion keeps only candidates with a score.
+    ///
+    /// The call visits each eligible row once and borrows its stored bytes.
+    /// It copies text and attributes for the returned hits only. The lexical
+    /// leg builds postings for the query terms only.
     pub fn query_embedded_report(
         &self,
         text: &str,
@@ -845,8 +829,15 @@ impl Store {
         filter: Option<&QueryFilter>,
         control: QueryControl,
     ) -> Result<EmbeddedReport, QueryError> {
-        use crate::fts::index::{DEFAULT_FIELD, Document, LexicalIndex, SegmentIndex};
+        use crate::fts::index::{DEFAULT_FIELD, LexicalIndex, SegmentIndex};
         use crate::fts::search::{TermQuery, search};
+        /// One candidate: a chunk of a ready row, or a whole pending row.
+        struct Candidate {
+            row: rows::RowLocator,
+            chunk: usize,
+            bytes: Range<usize>,
+            state: EmbeddedRowState,
+        }
         let error = |detail: &str| QueryError::Store(invalid(detail));
         if !(1..=4096).contains(&k) {
             return Err(error("embedded query k must be in 1..=4096"));
@@ -860,101 +851,92 @@ impl Store {
             .then(|| self.embed_query(text))
             .transpose()
             .map_err(QueryError::Store)?;
-        let mut index = SegmentIndex::new();
-        let mut rows = Vec::new();
-        let mut dense = Vec::new();
-        let mut cursor = None;
-        let mut pending_rows = 0_u64;
-        let generation = loop {
-            let fields = DocumentFields::TEXT
-                | DocumentFields::ATTRIBUTES
-                | DocumentFields::METADATA
-                | DocumentFields::CHUNKS;
-            let page = self.embedded_page(fields, cursor, filter, &control)?;
-            for doc in page.documents {
-                let row = decode_row(doc.metadata.as_deref().unwrap_or_default())
-                    .map_err(QueryError::Store)?;
-                // An empty row has no chunk: it is never a candidate.
-                if row.state == EmbeddedRowState::Empty {
-                    continue;
-                }
-                let source = doc
-                    .text
-                    .as_deref()
-                    .ok_or_else(|| error("missing embedded source"))?;
-                if row.state == EmbeddedRowState::Pending {
-                    pending_rows = pending_rows.saturating_add(1);
-                    if leg != EmbeddedLeg::Dense {
-                        index
-                            .push_document(&self.tokenizer, &Document::with_text(source))
-                            .map_err(|e| error(&e.to_string()))?;
-                        rows.push(EmbeddedHit {
-                            version: DocumentVersion::new(doc.doc_id, doc.revision),
-                            chunk: 0,
-                            timestamp: doc.timestamp,
-                            bytes: 0..source.len(),
-                            text: source.to_owned(),
-                            attributes: doc.attributes.clone().unwrap_or_default(),
-                            score: 0.,
-                            state: EmbeddedRowState::Pending,
-                        });
-                    }
-                    continue;
-                }
-                let mut data = row.chunks;
-                if data.is_empty() {
-                    return Err(error("missing embedded chunks"));
-                }
-                let mut chunk = 0;
-                while !data.is_empty() {
-                    control.checkpoint()?;
-                    let (bytes, vector) =
-                        read_chunk(&mut data, source, dims).map_err(QueryError::Store)?;
-                    let chunk_text = source
-                        .get(bytes.clone())
-                        .ok_or_else(|| error("invalid embedded source span"))?;
-                    if let Some(query) = &query {
-                        let mut distance = 0.0;
-                        for (bytes, q) in vector.chunks_exact(4).zip(query) {
-                            let v = f32::from_le_bytes(
-                                bytes.try_into().map_err(|_| error("invalid vector"))?,
-                            );
-                            distance += (f64::from(v) - f64::from(*q)).powi(2);
-                        }
-                        dense.push((rows.len(), -distance));
-                    }
-                    if leg != EmbeddedLeg::Dense {
-                        index
-                            .push_document(&self.tokenizer, &Document::with_text(chunk_text))
-                            .map_err(|e| error(&e.to_string()))?;
-                    }
-                    rows.push(EmbeddedHit {
-                        version: DocumentVersion::new(doc.doc_id, doc.revision),
-                        chunk,
-                        timestamp: doc.timestamp,
-                        bytes,
-                        text: chunk_text.to_owned(),
-                        attributes: doc.attributes.clone().unwrap_or_default(),
-                        score: 0.,
-                        state: EmbeddedRowState::Ready,
-                    });
-                    chunk += 1;
-                }
-            }
-            cursor = page.continuation;
-            if cursor.is_none() {
-                break page.generation;
-            }
-        };
-        dense.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        let mut lexical = Vec::new();
-        if leg != EmbeddedLeg::Dense && index.total_tokens() > 0 {
-            let terms = self
-                .tokenizer
+        let terms: Vec<Vec<u8>> = if leg == EmbeddedLeg::Dense {
+            Vec::new()
+        } else {
+            self.tokenizer
                 .analyze(text)
                 .into_iter()
-                .map(|t| t.term.into_bytes())
-                .collect();
+                .map(|token| token.term.into_bytes())
+                .collect()
+        };
+        // Set when a stored chunk holds a query term.
+        let matched = std::cell::Cell::new(false);
+        let is_query_term = |term: &str| {
+            let hit = terms
+                .iter()
+                .any(|query| query.as_slice() == term.as_bytes());
+            if hit {
+                matched.set(true);
+            }
+            hit
+        };
+        let mut index = SegmentIndex::new();
+        let mut candidates = Vec::new();
+        let mut dense = Vec::new();
+        let mut pending_rows = 0_u64;
+        let pinned = self.pin_rows(&control)?;
+        pinned.for_each(filter, |row| {
+            let stored = decode_row(row.metadata).map_err(QueryError::Store)?;
+            // An empty row has no chunk: it is never a candidate.
+            if stored.state == EmbeddedRowState::Empty {
+                return Ok(ControlFlow::Continue(()));
+            }
+            let source = row.text.ok_or_else(|| error("missing embedded source"))?;
+            if stored.state == EmbeddedRowState::Pending {
+                pending_rows = pending_rows.saturating_add(1);
+                if leg != EmbeddedLeg::Dense {
+                    index
+                        .push_text_for_terms(&self.tokenizer, source, is_query_term)
+                        .map_err(|e| error(&e.to_string()))?;
+                    candidates.push(Candidate {
+                        row: row.locator,
+                        chunk: 0,
+                        bytes: 0..source.len(),
+                        state: EmbeddedRowState::Pending,
+                    });
+                }
+                return Ok(ControlFlow::Continue(()));
+            }
+            let mut data = stored.chunks;
+            if data.is_empty() {
+                return Err(error("missing embedded chunks"));
+            }
+            let mut chunk = 0;
+            while !data.is_empty() {
+                control.checkpoint()?;
+                let (bytes, vector) =
+                    read_chunk(&mut data, source, dims).map_err(QueryError::Store)?;
+                let chunk_text = source
+                    .get(bytes.clone())
+                    .ok_or_else(|| error("invalid embedded source span"))?;
+                if let Some(query) = &query {
+                    let mut distance = 0.0;
+                    for (word, q) in vector.as_chunks::<4>().0.iter().zip(query) {
+                        let v = f32::from_le_bytes(*word);
+                        distance += (f64::from(v) - f64::from(*q)).powi(2);
+                    }
+                    dense.push((candidates.len(), -distance));
+                }
+                if leg != EmbeddedLeg::Dense {
+                    index
+                        .push_text_for_terms(&self.tokenizer, chunk_text, is_query_term)
+                        .map_err(|e| error(&e.to_string()))?;
+                }
+                candidates.push(Candidate {
+                    row: row.locator,
+                    chunk,
+                    bytes,
+                    state: EmbeddedRowState::Ready,
+                });
+                chunk += 1;
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+        dense.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut lexical = Vec::new();
+        // Without a stored query term no chunk has a lexical score.
+        if matched.get() {
             let mut corpus = LexicalIndex::new();
             corpus
                 .push_segment(index)
@@ -962,7 +944,7 @@ impl Store {
             lexical = search(
                 &corpus,
                 &TermQuery::flat(terms, &[DEFAULT_FIELD]),
-                rows.len(),
+                candidates.len(),
                 Default::default(),
             )
             .map_err(|e| error(&e.to_string()))?
@@ -975,7 +957,7 @@ impl Store {
             EmbeddedLeg::Dense => dense,
             EmbeddedLeg::Lexical => lexical,
             EmbeddedLeg::Hybrid => {
-                let mut scores = vec![0.; rows.len()];
+                let mut scores = vec![0.; candidates.len()];
                 for hits in [&dense, &lexical] {
                     for (rank, (row, _)) in hits.iter().enumerate() {
                         *scores
@@ -995,21 +977,31 @@ impl Store {
             }
         };
         control.checkpoint()?;
-        let mut rows: Vec<_> = rows.into_iter().map(Some).collect();
-        let hits = ranked
-            .into_iter()
-            .take(k)
-            .map(|(i, score)| {
-                let mut hit = rows
-                    .get_mut(i)
-                    .and_then(Option::take)
-                    .ok_or_else(|| error("invalid chunk rank"))?;
-                hit.score = score;
-                Ok(hit)
-            })
-            .collect::<Result<_, _>>()?;
+        let mut hits = Vec::new();
+        for (position, score) in ranked.into_iter().take(k) {
+            let candidate = candidates
+                .get(position)
+                .ok_or_else(|| error("invalid chunk rank"))?;
+            let row = pinned.row(candidate.row).map_err(QueryError::Store)?;
+            let text = row
+                .text
+                .and_then(|source| source.get(candidate.bytes.clone()))
+                .ok_or_else(|| error("invalid embedded source span"))?;
+            hits.push(EmbeddedHit {
+                version: row.version,
+                chunk: candidate.chunk,
+                timestamp: row.timestamp,
+                bytes: candidate.bytes.clone(),
+                text: text.to_owned(),
+                attributes: pinned
+                    .attributes(candidate.row)
+                    .map_err(QueryError::Store)?,
+                score,
+                state: candidate.state,
+            });
+        }
         Ok(EmbeddedReport {
-            generation,
+            generation: pinned.generation(),
             pending_rows,
             hits,
         })

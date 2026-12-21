@@ -95,6 +95,9 @@ run(
 );
 // Use the API: electron-builder's CLI auto-loads an env file. This fixture does not.
 process.env.CSC_IDENTITY_AUTO_DISCOVERY = 'false';
+// electron-builder skips signing in a pull request build unless this is set.
+// The skip protects certificates. This fixture signs ad hoc and has none.
+process.env.CSC_FOR_PULL_REQUEST = 'true';
 await build({
   projectDir: fixture,
   targets: Platform.MAC.createTarget(['dir'], Arch[arch]),
